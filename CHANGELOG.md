@@ -1,0 +1,39 @@
+# Changelog
+
+## 2.4.1
+- The IP is no longer taken from a single site: two sites are asked at once, and if they disagree, all of them, and the majority wins. Fixes a wrong country (e.g. Azerbaijan instead of Iran) on ISPs that route traffic for some destinations through another country's network. Sites that disagreed are listed in the menu.
+
+## 2.4.0
+- **"Wrong country?" menu**: some ISPs use addresses that every location database places in another country (for example Iranian connections that exit through an Azerbaijani network). One click corrects the whole network (by its AS number) to the country of your Windows region; it can be undone from the same menu. A confirmation reminds you to do this only with the VPN off.
+- Overrides can target a network number (`override=AS64500=IR,Iran`) as well as an address range.
+- Settings file: never reset to defaults when it is temporarily locked; written atomically; UTF-16 files are read; edits are picked up immediately (also on FAT32).
+- No "Location changed" toast after your own correction; no false IPv6 warning when only IPv4 was corrected.
+- Errors when saving settings or changing autostart are now shown.
+
+## 2.3.1
+- Installer/uninstaller dialogs in English, or Persian when Windows is set to Persian.
+- IPv6 test uses its own connection; WinINet rejects responses without a status code.
+- Diagnose ignores non-IP answers (e.g. captive portals); report written to %TEMP% if the exe folder is read-only.
+- Surrogate-safe text truncation in tooltips and notifications.
+- Broken settings (invalid `proxy=`) no longer retried every 5 s; re-checked when iptray.ini changes.
+- Fails visibly if the single-instance check can't be set up.
+
+## 2.3.0
+- Background IPv6 leak test with a yellow warning stripe.
+- Remembers the last working IP-check site; "rechecking…" hint after network changes.
+- Full ISO 3166 country names; clearer badge colours; outlined offline badge.
+- Menu opens beside the tray icon when IPTray is launched again.
+- Installer refuses "Run as a different administrator"; reports if the app didn't start.
+
+## 2.2.0
+- Instant re-check on proxy/network changes (registry and network notifications), rate-limited.
+- Country-change toasts only after two consistent checks.
+- Per-network geolocation backoff; straight-alpha icons; `Diagnose…` runs in parallel.
+
+## 2.1.0
+- Checks through WinINet (same proxy/PAC settings as the browser); no silent direct fallback with PAC.
+- HTTPS-only geolocation, dark-mode menu, DPI-correct icons, version shown in the menu and exe properties.
+- Per-user installer with Start-menu shortcut, autostart and uninstaller.
+
+## 1.x
+- First versions: tray badge, tooltip, notifications, iptray.ini.

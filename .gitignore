@@ -1,0 +1,16 @@
+# build output
+*.exe
+
+setup/IPTray.exe
+dist/
+
+# created at runtime next to the exe
+iptray.ini
+iptray-diag.txt
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

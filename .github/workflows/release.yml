@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Check tag matches version.go
+        run: |
+          VERSION=$(sed -n 's/^const appVersion = "\(.*\)"/\1/p' version.go)
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version.go ($VERSION)"; exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build
+        run: |
+          bash build.sh
+          GOOS=windows GOARCH=amd64 go vet . ./setup
+
+      - name: Package
+        run: |
+          mkdir dist
+          sha256sum IPTray-Setup.exe IPTray.exe > SHA256SUMS.txt
+          zip -j "dist/IPTray-Setup-v$VERSION.zip" IPTray-Setup.exe README.md README.fa.md LICENSE SHA256SUMS.txt
+          zip -j "dist/IPTray-portable-v$VERSION.zip" IPTray.exe README.md README.fa.md LICENSE SHA256SUMS.txt
+          cp SHA256SUMS.txt dist/
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: IPTray ${{ env.VERSION }}
+          files: dist/*
+          generate_release_notes: true
