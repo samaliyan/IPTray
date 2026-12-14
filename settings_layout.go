@@ -140,7 +140,7 @@ func settingsLayout() []dlgItem {
 		{class: clsStatic, style: ssNoPrefix, x: L, y: 118, cx: 252, cy: 45, id: idsFollowNote},
 
 		group(175, 157, "Advanced"),
-		label(188, "Check IP &through:"),
+		label(188, "Check IP t&hrough:"),
 		combo(idsMethod, 188),
 		label(206, "Use this &proxy:"),
 		edit(idsProxy, 206, W, 13, esAutoHScroll),

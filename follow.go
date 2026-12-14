@@ -94,7 +94,20 @@ func localeCandidates(country string) []string {
 
 // validLocaleName: only plain BCP-47 names ("fr-FR", "sr-Latn-RS") are ever
 // passed to Windows tools.
+// An alternate sort may follow after "_" (letters only), as Windows stores
+// it: "es-ES_tradnl", "de-DE_phoneb".
 func validLocaleName(s string) bool {
+	if base, sort, ok := strings.Cut(s, "_"); ok {
+		if len(sort) < 1 || len(sort) > 10 {
+			return false
+		}
+		for _, c := range sort {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+				return false
+			}
+		}
+		s = base
+	}
 	if len(s) < 2 || len(s) > 20 {
 		return false
 	}

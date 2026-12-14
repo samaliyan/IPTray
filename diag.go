@@ -34,7 +34,7 @@ func writeDiagReport() string {
 	fmt.Fprintf(&b, "iptray.ini: method=%s proxy=%q notify=%s interval=%s%s",
 		c.Method, redactProxy(c.Proxy), c.Notify, c.Interval, nl)
 	if c.BadProxy != "" {
-		fmt.Fprintf(&b, "  !! invalid proxy= value: %q%s", c.BadProxy, nl)
+		fmt.Fprintf(&b, "  !! invalid proxy= value: %q%s", redactProxy(c.BadProxy), nl)
 	}
 	b.WriteString(nl)
 

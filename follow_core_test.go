@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The follower engine, run against a fake setting and an in-memory backup.
@@ -20,6 +21,7 @@ func (m mapStore) del(n string) { delete(m, n) }
 type fakeSetting struct {
 	value   string
 	failSet bool
+	partial bool // a restore puts the value back but fails on the rest
 	crash   bool // the set happens, but IPTray "dies" before it returns
 	sets    int
 }
@@ -39,6 +41,14 @@ func newFake(t *testing.T, value string) (*follower, *fakeSetting, mapStore) {
 		}
 		return nil
 	}
+	restore := func(v string) error {
+		if fs.partial {
+			fs.sets++
+			fs.value = v
+			return errors.New("some formats didn't come back")
+		}
+		return set(v)
+	}
 	f := &follower{
 		name:    "time zone",
 		key:     "TZ",
@@ -48,7 +58,7 @@ func newFake(t *testing.T, value string) (*follower, *fakeSetting, mapStore) {
 		},
 		current: func() (string, error) { return fs.value, nil },
 		set:     set,
-		restore: set,
+		restore: restore,
 		valid:   func(v string) bool { return v != "Atlantis" },
 		display: func(v string) string { return v },
 		same:    strings.EqualFold,
@@ -240,11 +250,10 @@ func TestFollowRestoreNowWinsTheRace(t *testing.T) {
 	check(on, "FR", "IR")
 	check(on, "FR", "IR")
 	fs.value = "Tokyo" // changed by hand: an ordinary "off" would keep it
-	followMu.Lock()    // hold the restore back
+	followRestoreBegin()
+	check(off, "FR", "IR") // the options are off now; a check runs before the restore
 	done := make(chan bool)
 	followRestoreNow(func() { done <- true })
-	followMu.Unlock()
-	check(off, "FR", "IR") // may run before or after the restore
 	<-done
 	if fs.value != "Tehran" || len(store) != 0 {
 		t.Errorf("value %q store %v", fs.value, store)
@@ -254,9 +263,70 @@ func TestFollowRestoreNowWinsTheRace(t *testing.T) {
 func TestFollowStopped(t *testing.T) {
 	_, fs, _ := newFake(t, "Tehran")
 	check(on, "FR", "IR")
-	followHalt()
+	followHalt(time.Second)
 	check(on, "FR", "IR")
 	if fs.value != "Tehran" {
 		t.Error("nothing changes after Exit began")
+	}
+}
+
+// A value IPTray couldn't put back (e.g. an unknown name) is never changed.
+func TestFollowNeverChangesWhatCantBeRestored(t *testing.T) {
+	_, fs, store := newFake(t, "Atlantis")
+	check(on, "FR", "IR")
+	check(on, "FR", "IR")
+	if fs.value != "Atlantis" || fs.sets != 0 || len(store) != 0 {
+		t.Errorf("value %q sets %d store %v", fs.value, fs.sets, store)
+	}
+	if _, w := takeFollowToasts(); len(w) != 1 {
+		t.Errorf("warns %q", w)
+	}
+}
+
+// A half-done restore keeps the backup and is tried again on Exit.
+func TestFollowPartialRestoreKeepsBackup(t *testing.T) {
+	_, fs, store := newFake(t, "Tehran")
+	check(on, "FR", "IR")
+	check(on, "FR", "IR")
+	fs.partial = true
+	check(off, "FR", "IR")
+	check(off, "FR", "IR")
+	if store["TZOriginal"] != "Tehran" {
+		t.Fatalf("the backup must stay: %v", store)
+	}
+	fs.partial = false
+	if failed := followStop(); len(failed) != 0 || len(store) != 0 || fs.sets != 3 { // set, half restore, restore on Exit
+		t.Errorf("failed %q store %v sets %d", failed, store, fs.sets)
+	}
+}
+
+// A failed "put my own back" warns once and is not tried again by itself.
+func TestFollowRestoreNowFailsOnce(t *testing.T) {
+	_, fs, store := newFake(t, "Tehran")
+	check(on, "FR", "IR")
+	check(on, "FR", "IR")
+	takeFollowToasts()
+	fs.failSet = true
+	followRestoreBegin()
+	done := make(chan bool)
+	followRestoreNow(func() { done <- true })
+	<-done
+	check(off, "FR", "IR")
+	check(off, "FR", "IR")
+	if _, w := takeFollowToasts(); len(w) != 1 || fs.sets != 2 || store["TZOriginal"] == "" {
+		t.Errorf("warns %q sets %d store %v", w, fs.sets, store)
+	}
+}
+
+func TestValidLocaleNameSorts(t *testing.T) {
+	for _, ok := range []string{"es-ES_tradnl", "de-DE_phoneb", "ja-JP_radstr"} {
+		if !validLocaleName(ok) {
+			t.Errorf("%s", ok)
+		}
+	}
+	for _, bad := range []string{"es-ES_", "_x", "es-ES_trad'nl", "es_ES_x", "es-ES_123"} {
+		if validLocaleName(bad) {
+			t.Errorf("%s must be refused", bad)
+		}
 	}
 }

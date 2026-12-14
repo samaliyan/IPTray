@@ -427,7 +427,7 @@ func withSetting(ini, key, value string) string {
 // settingLines returns the values of all active key= lines, as written.
 func settingLines(ini, key string) []string {
 	var out []string
-	for _, l := range strings.Split(ini, "\n") {
+	for _, l := range iniLines(ini) {
 		t := strings.TrimSpace(strings.TrimPrefix(l, "\ufeff"))
 		if t == "" || t[0] == ';' || t[0] == '#' {
 			continue
@@ -516,7 +516,11 @@ func editConfigAt(path string, f func(string) string) error {
 	default:
 		return err
 	}
-	return writeFileAtomic(path, []byte(f(decodeIni(b))))
+	text := decodeIni(b)
+	if !strings.Contains(text, "\n") { // old Mac line endings: make them Windows ones
+		text = strings.ReplaceAll(text, "\r", "\r\n")
+	}
+	return writeFileAtomic(path, []byte(f(text)))
 }
 
 // normTarget turns an override target into a canonical form: "AS29049" or

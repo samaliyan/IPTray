@@ -417,7 +417,7 @@ func doFetch(backoffs geoBackoffs, pac pacCache, lastGood string, demoted map[st
 	var err error
 	switch {
 	case c.BadProxy != "":
-		err = fmt.Errorf("invalid proxy=%s in iptray.ini", c.BadProxy)
+		err = fmt.Errorf("invalid proxy=%s in iptray.ini", redactProxy(c.BadProxy))
 		res.configErr = true
 	case len(routes) == 0:
 		err = errors.New("no way to connect (WinINet unavailable)")
@@ -631,7 +631,7 @@ func beginExit(restore bool) {
 			if restore {
 				done <- followStop()
 			} else {
-				followHalt()
+				followHalt(time.Minute)
 				done <- nil
 			}
 		}()
@@ -1185,14 +1185,16 @@ func showMenu(at *POINT) {
 		settingsApplied(old, getCfg())
 	case idFollowRestore:
 		old := getCfg()
-		followRestoreNow(postFollowToast) // first, so no check drops the backup before it
+		followRestoreBegin() // first, so no check drops the backup before the restore
 		if err := editConfig(func(ini string) string {
 			return withSetting(withSetting(ini, "timezone", "off"), "dateformat", "off")
 		}); err != nil {
+			followRestoreCancel() // still on: restoring now would be undone again
 			showBalloon("Can't save the setting", err.Error())
 			break
 		}
 		reloadConfigIfChanged()
+		followRestoreNow(postFollowToast)
 		settingsApplied(old, getCfg())
 	case idRefresh:
 		requestRefresh()
@@ -1234,10 +1236,14 @@ func wndProc(h windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		onRefresh()
 		return 0
 	case WM_SHOWSELF:
-		onShowSelf()
+		if !exiting {
+			onShowSelf()
+		}
 		return 0
 	case WM_SHOWSETTINGS:
-		openSettings()
+		if !exiting {
+			openSettings()
+		}
 		return 0
 	case WM_FOLLOW:
 		onFollowToast()
@@ -1281,7 +1287,7 @@ func wndProc(h windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		if wParam != 0 {
 			// Windows is shutting down or signing out: wait for a change in
 			// progress, keep the backup; IPTray continues from it next time
-			followHalt()
+			followHalt(4 * time.Second) // never hold up the shutdown for long
 		}
 		return 0
 	case WM_DESTROY:

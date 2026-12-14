@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // followStore keeps the backup (the registry on Windows).
@@ -215,11 +216,13 @@ func (f *follower) step(c Config, info Info, ok bool, home string) string {
 		if b.empty() || restoreRequested.Load() {
 			return ""
 		}
+		if f.failed {
+			// a restore failed (maybe half done): keep the backup, it is
+			// tried again when the option is switched, and on Exit
+			return ""
+		}
 		toast := ""
 		if b.original != "" && f.ours(b, current) && !f.same(current, b.original) {
-			if f.failed {
-				return "" // shown; tried again when the option is switched
-			}
 			if err := f.change(b.original, true, b.original); err != nil {
 				f.failed = true
 				f.setErr("Couldn't put your " + f.name + " back: " + err.Error())
@@ -236,7 +239,7 @@ func (f *follower) step(c Config, info Info, ok bool, home string) string {
 	}
 
 	atHome := home != "" && strings.EqualFold(info.CountryCode, home)
-	if atHome && b.original != "" && !f.ours(b, current) {
+	if atHome && b.original != "" && !f.ours(b, current) && !f.failed {
 		// back home and the value is the user's (their original, or one they
 		// picked since): it is their own now; the next trip saves it afresh
 		f.clearBackup()
@@ -250,6 +253,10 @@ func (f *follower) step(c Config, info Info, ok bool, home string) string {
 	}
 	if b.original == "" {
 		// never change anything that couldn't be put back
+		if f.valid != nil && !f.valid(current) {
+			f.setErr("IPTray can't save your " + f.name + " (" + current + "), so it does not change it.")
+			return ""
+		}
 		if f.save != nil {
 			if err := f.save(); err != nil {
 				f.setErr("Couldn't back up your " + f.name + ", so IPTray did not change it: " + err.Error())
@@ -264,7 +271,12 @@ func (f *follower) step(c Config, info Info, ok bool, home string) string {
 	}
 	back := f.same(z, b.original)
 	if err := f.change(z, back, b.original); err != nil {
-		f.setErr("Couldn't change the " + f.name + ": " + err.Error())
+		if back {
+			f.failed = true // keep the backup; tried again on Exit
+			f.setErr("Couldn't put your " + f.name + " back: " + err.Error())
+		} else {
+			f.setErr("Couldn't change the " + f.name + ": " + err.Error())
+		}
 		return ""
 	}
 	f.setErr("")
@@ -275,27 +287,38 @@ func (f *follower) step(c Config, info Info, ok bool, home string) string {
 	return capitalize(f.name) + " changed to " + f.display(z)
 }
 
-// followRetry: the user switched an option; a failed restore may be tried
-// again. (The switch itself is noticed by the next step.)
-func followRetry() {
+// followRetry: the user switched the options for which switched() is true;
+// a failed restore of those may be tried again. (The switch itself is
+// noticed by the next step.)
+func followRetry(switched func(*follower) bool) {
 	go func() {
 		followMu.Lock()
 		defer followMu.Unlock()
 		for _, f := range followers {
-			f.failed = false
+			if switched(f) {
+				f.failed = false
+			}
 		}
 	}()
 }
 
-// followRestoreNow puts every saved original back, whatever is set now
-// (menu "Turn off and restore"). Call it before the options are switched
-// off. Runs in the background; done() is called when finished.
+// followRestoreBegin: "Turn off and put my own back" was chosen. Call it
+// before the options are switched off, so no check drops the backup first;
+// then followRestoreNow, or followRestoreCancel if switching off failed.
+func followRestoreBegin()  { restoreRequested.Store(true) }
+func followRestoreCancel() { restoreRequested.Store(false) }
+
+// followRestoreNow puts every saved original back, whatever is set now.
+// The options are off by now. Runs in the background; done() is called
+// when finished.
 func followRestoreNow(done func()) {
 	restoreRequested.Store(true)
 	go func() {
 		followMu.Lock()
 		for _, f := range followers {
+			f.seen, f.wasOn = true, false // the switch to off is this restore
 			if orig, err := f.restoreSaved(true); err != nil {
+				f.failed = true
 				f.setErr("Couldn't put your " + f.name + " back: " + err.Error())
 			} else if orig != "" {
 				addFollowToast("Your " + f.name + " is back: " + f.display(orig))
@@ -325,11 +348,20 @@ func followStop() []string {
 }
 
 // followHalt: Windows is shutting down or IPTray is closed by its installer.
-// Waits for a change in progress and stops; the backup stays for next time.
-func followHalt() {
-	followMu.Lock()
-	followStopped = true
-	followMu.Unlock()
+// Waits (at most wait) for a change in progress and stops; the backup stays
+// for next time. A change still running then is recorded as Pending.
+func followHalt(wait time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		followMu.Lock()
+		followStopped = true
+		followMu.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(wait):
+	}
 }
 
 // restoreSaved (followMu held). force: also when the user changed it since.
@@ -347,12 +379,15 @@ func (f *follower) restoreSaved(force bool) (string, error) {
 		return "", err
 	}
 	restored := ""
-	if !f.same(current, b.original) && (force || f.ours(b, current)) {
+	// after a failed (maybe half done) restore, try it again even when the
+	// main value already looks right: the formats behind it may not be
+	if f.failed || !f.same(current, b.original) && (force || f.ours(b, current)) {
 		if err := f.change(b.original, true, b.original); err != nil {
 			return "", err
 		}
 		restored = b.original
 	}
+	f.failed = false
 	f.clearBackup()
 	f.sync.reset(false)
 	f.setErr("")

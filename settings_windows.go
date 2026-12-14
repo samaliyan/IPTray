@@ -211,8 +211,9 @@ func followNote() string {
 	lines := []string{"Home: " + home + ".",
 		"Your own settings are saved first and come back at home, when an option is turned off, on Exit and uninstall."}
 	for _, f := range followers {
-		if e := f.info().err; e != "" {
-			lines = append(lines, "⚠ "+truncate(e, 60)+" (see the menu)")
+		if f.info().err != "" { // one line: the details are in the menu
+			lines = append(lines, "⚠ A change didn't work – see Follow my location in the menu.")
+			break
 		}
 	}
 	if tzAutoOn() && getCfg().TimeZone {
@@ -268,7 +269,7 @@ func settingsSave(h windows.Handle) bool {
 // settingsApplied reacts to saved settings (also used by the menu toggles).
 func settingsApplied(old, now Config) {
 	if old.TimeZone != now.TimeZone || old.DateFormat != now.DateFormat {
-		followRetry() // the next step notices the switch itself
+		followRetry(func(f *follower) bool { return f.enabled(old) != f.enabled(now) })
 	}
 	if overridesText(old) != overridesText(now) {
 		// the user corrected (or uncorrected) a network, they didn't move
