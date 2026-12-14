@@ -1184,7 +1184,6 @@ func showMenu(at *POINT) {
 		reloadConfigIfChanged() // the menu shows the new state right away
 		settingsApplied(old, getCfg())
 	case idFollowRestore:
-		old := getCfg()
 		followRestoreBegin() // first, so no check drops the backup before the restore
 		if err := editConfig(func(ini string) string {
 			return withSetting(withSetting(ini, "timezone", "off"), "dateformat", "off")
@@ -1194,8 +1193,9 @@ func showMenu(at *POINT) {
 			break
 		}
 		reloadConfigIfChanged()
+		// not settingsApplied: its retry would clear a failure of this restore
 		followRestoreNow(postFollowToast)
-		settingsApplied(old, getCfg())
+		wakeFetch()
 	case idRefresh:
 		requestRefresh()
 	case idOpenWeb:

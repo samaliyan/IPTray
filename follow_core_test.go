@@ -330,3 +330,39 @@ func TestValidLocaleNameSorts(t *testing.T) {
 		}
 	}
 }
+
+// The menu's "put my own back" must not be undone by a retry of the
+// switched options (as Settings' save does): a failure stays failed and
+// the backup is kept, also with a value picked by hand.
+func TestFollowRestoreNowFailureNotClearedByRetry(t *testing.T) {
+	_, fs, store := newFake(t, "Tehran")
+	check(on, "FR", "IR")
+	check(on, "FR", "IR")
+	fs.value = "Tokyo"
+	fs.failSet = true
+	followRestoreBegin()
+	done := make(chan bool)
+	followRestoreNow(func() { done <- true })
+	<-done
+	check(off, "FR", "IR")
+	if store["TZOriginal"] != "Tehran" {
+		t.Fatalf("backup lost: %v", store)
+	}
+}
+
+// After a failed restore, a value the user then picks by hand is theirs:
+// Exit doesn't overwrite it, and a later success clears the failure.
+func TestFollowFailedThenUserChoice(t *testing.T) {
+	_, fs, store := newFake(t, "Tehran")
+	check(on, "FR", "IR")
+	check(on, "FR", "IR")
+	fs.failSet = true
+	check(on, "IR", "IR")
+	check(on, "IR", "IR") // back home, restore fails
+	fs.failSet = false
+	fs.value = "Dubai" // the user sets it by hand
+	followStop()
+	if fs.value != "Dubai" || len(store) != 0 {
+		t.Errorf("value %q store %v", fs.value, store)
+	}
+}

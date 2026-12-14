@@ -225,7 +225,7 @@ func (f *follower) step(c Config, info Info, ok bool, home string) string {
 		if b.original != "" && f.ours(b, current) && !f.same(current, b.original) {
 			if err := f.change(b.original, true, b.original); err != nil {
 				f.failed = true
-				f.setErr("Couldn't put your " + f.name + " back: " + err.Error())
+				f.setErr("Couldn't put your " + f.name + " back: " + err.Error() + retryHint)
 				return ""
 			}
 			toast = "Your " + f.name + " is back: " + f.display(b.original)
@@ -273,19 +273,23 @@ func (f *follower) step(c Config, info Info, ok bool, home string) string {
 	if err := f.change(z, back, b.original); err != nil {
 		if back {
 			f.failed = true // keep the backup; tried again on Exit
-			f.setErr("Couldn't put your " + f.name + " back: " + err.Error())
+			f.setErr("Couldn't put your " + f.name + " back: " + err.Error() + retryHint)
 		} else {
 			f.setErr("Couldn't change the " + f.name + ": " + err.Error())
 		}
 		return ""
 	}
 	f.setErr("")
+	f.failed = false
 	if back {
 		f.clearBackup() // home again: the user's value is theirs, nothing to keep
 		return "Your " + f.name + " is back: " + f.display(z)
 	}
 	return capitalize(f.name) + " changed to " + f.display(z)
 }
+
+// retryHint tells how to try a failed restore again.
+const retryHint = ". Turn the option on and off, or exit IPTray, to try again."
 
 // followRetry: the user switched the options for which switched() is true;
 // a failed restore of those may be tried again. (The switch itself is
@@ -319,7 +323,7 @@ func followRestoreNow(done func()) {
 			f.seen, f.wasOn = true, false // the switch to off is this restore
 			if orig, err := f.restoreSaved(true); err != nil {
 				f.failed = true
-				f.setErr("Couldn't put your " + f.name + " back: " + err.Error())
+				f.setErr("Couldn't put your " + f.name + " back: " + err.Error() + retryHint)
 			} else if orig != "" {
 				addFollowToast("Your " + f.name + " is back: " + f.display(orig))
 			}
@@ -381,7 +385,8 @@ func (f *follower) restoreSaved(force bool) (string, error) {
 	restored := ""
 	// after a failed (maybe half done) restore, try it again even when the
 	// main value already looks right: the formats behind it may not be
-	if f.failed || !f.same(current, b.original) && (force || f.ours(b, current)) {
+	halfDone := f.failed && (f.same(current, b.original) || f.ours(b, current))
+	if halfDone || !f.same(current, b.original) && (force || f.ours(b, current)) {
 		if err := f.change(b.original, true, b.original); err != nil {
 			return "", err
 		}
