@@ -227,7 +227,8 @@ func main() {
 // that one must exclude its own PID from taskkill. Keep both in mind.
 func closeRunningInstance() {
 	cls := uintptr(unsafe.Pointer(u16(windowClass)))
-	for i := 0; i < 50; i++ {
+	// up to 15 s: IPTray first finishes a time zone / format change in progress
+	for i := 0; i < 150; i++ {
 		h, _, _ := pFindWindowW.Call(cls, 0)
 		if h == 0 {
 			time.Sleep(300 * time.Millisecond) // let the process finish exiting

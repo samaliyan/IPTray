@@ -84,8 +84,8 @@ func openSettingsFix(target string) {
 	}
 	text += target + "="
 	setText(h, idsOverrides, text)
-	windows.MessageBox(windows.HWND(h), utf16ptr("Type the right country after the = sign, as a 2-letter code and a name, e.g.\n\n"+
-		target+"=TR,Turkey\n\nOnly do this while your VPN is OFF. Then click Save."), utf16ptr(appName+" Settings"), 0x40)
+	modalBox(uintptr(h), "Type the right country after the = sign, as a 2-letter code and a name, e.g.\n\n"+
+		target+"=IR,Iran\n\nOnly do this while your VPN is OFF. Then click Save.", appName+" Settings", 0x40)
 	if c, _, _ := pGetDlgItem.Call(uintptr(h), idsOverrides); c != 0 {
 		pSendMessageW.Call(uintptr(h), wmNextDlgCtl, c, 1)
 		n := uintptr(len(utf16.Encode([]rune(text))))
@@ -119,6 +119,9 @@ func settingsProc(h windows.Handle, msg uint32, wParam, lParam uintptr) uintptr 
 		settingsInit(h)
 		return 1
 	case WM_COMMAND:
+		if wParam>>16 != 0 { // only clicks (BN_CLICKED = 0), Enter and Esc
+			return 0
+		}
 		switch uint16(wParam) {
 		case idOK:
 			if settingsSave(h) {
@@ -127,6 +130,17 @@ func settingsProc(h windows.Handle, msg uint32, wParam, lParam uintptr) uintptr 
 		case idCancel:
 			closeSettings()
 		case idsOpenFile:
+			if settingsRead(h).edited(settingsOrig) {
+				switch modalBox(uintptr(h), "Save your changes first?", appName+" Settings", 0x03|0x20 /*YESNOCANCEL|QUESTION*/) {
+				case 6: // Yes
+					if !settingsSave(h) {
+						return 1
+					}
+				case 7: // No
+				default:
+					return 1
+				}
+			}
 			closeSettings()
 			openSettingsFile()
 		}
@@ -161,7 +175,12 @@ func settingsInit(h windows.Handle) {
 			pSendMessageW.Call(uintptr(h), wmSetIcon, uintptr(i), uintptr(ic))
 		}
 	}
-	f := formFromConfig(getCfg())
+	ini := ""
+	if b, err := os.ReadFile(configPath()); err == nil {
+		ini = decodeIni(b)
+	}
+	f := formFromConfig(getCfg(), ini)
+	settingsOrig = f
 	setCheck(h, idsStartup, startupEnabled())
 	setText(h, idsInterval, f.Interval)
 	fillCombo(h, idsNotify, notifyChoices, f.Notify)
@@ -170,28 +189,44 @@ func settingsInit(h windows.Handle) {
 	setText(h, idsFollowNote, followNote())
 	fillCombo(h, idsMethod, methodChoices, f.Method)
 	setText(h, idsProxy, f.Proxy)
-	cue(h, idsProxy, "normally empty, e.g. socks5://127.0.0.1:10808")
+	cue(h, idsProxy, "empty = like Windows, e.g. socks5://127.0.0.1:10808")
 	setText(h, idsIPCheck, f.IPCheck)
 	setText(h, idsOverrides, f.Overrides)
 }
 
+// settingsRefreshNote updates the note when a change or failure happened
+// while the window is open.
+func settingsRefreshNote() {
+	if settingsDlg != 0 {
+		setText(settingsDlg, idsFollowNote, followNote())
+	}
+}
+
 // followNote is the text under the "Follow my location" options.
 func followNote() string {
-	lines := []string{"Your own settings are saved first and come back when you are home again, turn an option off or exit IPTray."}
+	home := "not set in Windows, so IPTray can't tell when you are home"
+	if r := windowsRegion(); r != "" {
+		home = countryName(r) + " (your Windows region)"
+	}
+	lines := []string{"Home: " + home + ".",
+		"Your own settings are saved first and come back at home, when an option is turned off, on Exit and uninstall."}
 	for _, f := range followers {
 		if e := f.info().err; e != "" {
-			lines = append(lines, "⚠ "+e)
+			lines = append(lines, "⚠ "+truncate(e, 60)+" (see the menu)")
 		}
 	}
-	if tzAutoOn() {
-		lines = append(lines, "⚠ Windows \"Set time zone automatically\" is on and may change the time zone back.")
+	if tzAutoOn() && getCfg().TimeZone {
+		lines = append(lines, "⚠ Windows sets the time zone automatically and may change it back.")
 	}
 	return strings.Join(lines, "\r\n")
 }
 
-func settingsSave(h windows.Handle) bool {
-	old := getCfg()
-	f := settingsForm{
+// settingsOrig is what the window showed when it opened.
+var settingsOrig settingsForm
+
+// settingsRead is what the window shows now.
+func settingsRead(h windows.Handle) settingsForm {
+	return settingsForm{
 		Interval:   getText(h, idsInterval),
 		Method:     methodChoices[comboIndex(h, idsMethod, len(methodChoices))].value,
 		Proxy:      getText(h, idsProxy),
@@ -201,8 +236,13 @@ func settingsSave(h windows.Handle) bool {
 		IPCheck:    getText(h, idsIPCheck),
 		Overrides:  getText(h, idsOverrides),
 	}
-	if field, problem := f.validate(); problem != "" {
-		windows.MessageBox(windows.HWND(h), utf16ptr(problem), utf16ptr(appName+" Settings"), 0x30 /*MB_ICONWARNING*/)
+}
+
+func settingsSave(h windows.Handle) bool {
+	old := getCfg()
+	f := settingsRead(h)
+	if field, problem := f.validate(settingsOrig); problem != "" {
+		modalBox(uintptr(h), problem, appName+" Settings", 0x30 /*MB_ICONWARNING*/)
 		id := map[formField]uint16{fieldInterval: idsInterval, fieldProxy: idsProxy, fieldIPCheck: idsIPCheck, fieldOverrides: idsOverrides}[field]
 		if c, _, _ := pGetDlgItem.Call(uintptr(h), uintptr(id)); c != 0 {
 			pSendMessageW.Call(uintptr(h), wmNextDlgCtl, c, 1)
@@ -210,9 +250,9 @@ func settingsSave(h windows.Handle) bool {
 		}
 		return false
 	}
-	if err := editConfig(f.apply); err != nil {
-		windows.MessageBox(windows.HWND(h), utf16ptr("The settings could not be saved:\n"+err.Error()+"\n\n"+configPath()),
-			utf16ptr(appName+" Settings"), 0x10 /*MB_ICONERROR*/)
+	if err := editConfig(func(ini string) string { return f.apply(ini, settingsOrig) }); err != nil {
+		modalBox(uintptr(h), "The settings could not be saved:\n"+err.Error()+"\n\n"+configPath(),
+			appName+" Settings", 0x10 /*MB_ICONERROR*/)
 		return false
 	}
 	if on := getCheck(h, idsStartup); on != startupEnabled() {
@@ -227,11 +267,8 @@ func settingsSave(h windows.Handle) bool {
 
 // settingsApplied reacts to saved settings (also used by the menu toggles).
 func settingsApplied(old, now Config) {
-	if old.TimeZone != now.TimeZone {
-		followOptionChanged(tzFollower, now.TimeZone)
-	}
-	if old.DateFormat != now.DateFormat {
-		followOptionChanged(localeFollower, now.DateFormat)
+	if old.TimeZone != now.TimeZone || old.DateFormat != now.DateFormat {
+		followRetry() // the next step notices the switch itself
 	}
 	if overridesText(old) != overridesText(now) {
 		// the user corrected (or uncorrected) a network, they didn't move
@@ -256,9 +293,9 @@ func overridesText(c Config) string {
 func openSettingsFile() {
 	reloadConfigIfChanged() // creates the file if it's missing
 	if _, err := os.Stat(configPath()); err != nil {
-		windows.MessageBox(windows.HWND(hwnd), utf16ptr("Can't create the settings file:\n"+configPath()+
-			"\n\nThe folder is probably read-only. Install IPTray with IPTray-Setup.exe or move it to a writable folder."),
-			utf16ptr(appName), 0x30)
+		modalBox(uintptr(hwnd), "Can't create the settings file:\n"+configPath()+
+			"\n\nThe folder is probably read-only. Install IPTray with IPTray-Setup.exe or move it to a writable folder.",
+			appName, 0x30)
 		return
 	}
 	openURL(configPath())

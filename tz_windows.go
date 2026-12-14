@@ -8,10 +8,8 @@ package main
 
 import (
 	"errors"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -33,12 +31,14 @@ var tzFollower = &follower{
 	name:    "time zone",
 	key:     "TZ",
 	enabled: func(c Config) bool { return c.TimeZone },
-	target:  tzTarget,
+	target:  func(i Info) string { return tzTargetWith(i, tzKnown) },
 	current: currentTimeZone,
 	set:     setTimeZone,
 	restore: setTimeZone,
 	display: tzDisplay,
 	same:    sameZone,
+	valid:   tzKnown,
+	store:   registryStore{},
 }
 
 type systemTime struct{ Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds uint16 }
@@ -135,9 +135,7 @@ func setTimeZone(id string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(filepath.Join(sys, "tzutil.exe"), "/s", id)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	out, err := cmd.CombinedOutput()
+	out, err := runHidden(20*time.Second, filepath.Join(sys, "tzutil.exe"), "/s", id)
 	if now, _ := currentTimeZone(); sameZone(now, id) {
 		return nil
 	}

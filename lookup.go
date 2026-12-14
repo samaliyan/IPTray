@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Info is what we know about the current public IP.
@@ -67,7 +68,8 @@ func newGoFetcher(proxy *url.URL) *goFetcher {
 		TLSHandshakeTimeout:   7 * time.Second,
 		ResponseHeaderTimeout: 7 * time.Second,
 	}
-	return &goFetcher{tr: tr, client: &http.Client{Timeout: 9 * time.Second, Transport: tr}}
+	return &goFetcher{tr: tr, client: &http.Client{Timeout: 9 * time.Second, Transport: tr,
+		CheckRedirect: httpsRedirectsOnly}}
 }
 
 func (g *goFetcher) Get(ctx context.Context, u string) ([]byte, error) {
@@ -423,6 +425,57 @@ var geoProviders = []geoProvider{
 	},
 }
 
+// httpsRedirectsOnly: a redirect may never leave HTTPS (the answer is the
+// VPN's IP and its location).
+func httpsRedirectsOnly(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != "https" {
+		return errors.New("redirect to a non-https address refused")
+	}
+	if len(via) >= 5 {
+		return errors.New("too many redirects")
+	}
+	return nil
+}
+
+// maxField caps every text a provider returns (a city, an ISP…): the tray,
+// menu and toasts measure and copy them, and a provider could send 64 KB.
+const maxField = 100
+
+// cleanText drops control characters (a NUL would break every Win32 call)
+// and caps the length.
+func cleanText(s string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxField {
+			break
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == utf8.RuneError {
+			continue
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// cleanInfo validates a provider's answer: the country must be a 2-letter
+// code, every text is cleaned.
+func cleanInfo(i Info) (Info, error) {
+	cc := strings.ToUpper(strings.TrimSpace(i.CountryCode))
+	if !isCountryCode(cc) {
+		return Info{}, errors.New("no valid country code")
+	}
+	i.CountryCode = cc
+	for _, f := range []*string{&i.IP, &i.Country, &i.Region, &i.City, &i.ISP, &i.ASN, &i.TimeZone} {
+		*f = cleanText(*f)
+	}
+	if i.Country == "" {
+		i.Country = countryName(cc)
+	}
+	return i, nil
+}
+
 // fetchGeo asks all providers at once and takes the majority country
 // (a single database sometimes mislabels a range). All providers use HTTPS,
 // so the (VPN) IP being looked up is never sent in clear text.
@@ -444,6 +497,9 @@ func fetchGeo(ctx context.Context, f fetcher, ip string) (Info, error) {
 				return
 			}
 			info, err := p.parse(body)
+			if err == nil {
+				info, err = cleanInfo(info)
+			}
 			results[i] = result{name: p.name, info: info, err: err}
 		}(i, p)
 	}

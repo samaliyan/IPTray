@@ -210,7 +210,7 @@ func fetchLoop() {
 		st.mu.Lock()
 		info, fresh := st.info, r.ok && st.lastErr == "" && !st.geoFailed && st.info.known()
 		st.mu.Unlock()
-		if followStep(getCfg(), info, fresh) {
+		if followStep(getCfg, info, fresh, windowsRegion) {
 			postFollowToast()
 		}
 		if r.eventDriven {
@@ -379,8 +379,8 @@ func doFetch(backoffs geoBackoffs, pac pacCache, lastGood string, demoted map[st
 				delete(demoted, k)
 			}
 		}
-		v6Gen.Add(1)
 		st.mu.Lock()
+		v6Gen.Add(1)
 		st.v6 = Info{}
 		st.checking = true
 		st.mu.Unlock()
@@ -523,10 +523,11 @@ func startIPv6Test(plan routePlan) bool {
 			v6.IP = a
 			getCfg().applyOverride(&v6)
 		}
-		if gen != v6Gen.Load() {
+		st.mu.Lock()
+		if gen != v6Gen.Load() { // checked under st.mu: doFetch bumps it there
+			st.mu.Unlock()
 			return // the network changed meanwhile: this result is stale
 		}
-		st.mu.Lock()
 		changed := st.v6 != v6
 		st.v6 = v6
 		st.mu.Unlock()
@@ -580,6 +581,9 @@ func addTrayIcon() {
 // tryAddTray adds the icon; at logon the taskbar may not be ready yet, so on
 // failure it retries every 2 s for up to 2 minutes.
 func tryAddTray() {
+	if exiting {
+		return
+	}
 	r, _, _ := pShellNotifyIconW.Call(NIM_ADD, uintptr(unsafe.Pointer(&nid)))
 	if r == 0 {
 		// maybe it already exists (e.g. after a TaskbarCreated race): try modify
@@ -598,8 +602,49 @@ func tryAddTray() {
 }
 
 func removeTrayIcon() {
-	pShellNotifyIconW.Call(NIM_DELETE, uintptr(unsafe.Pointer(&nid)))
+	if trayAdded {
+		pShellNotifyIconW.Call(NIM_DELETE, uintptr(unsafe.Pointer(&nid)))
+		trayAdded = false
+	}
+	pKillTimer.Call(uintptr(hwnd), timerTrayRetry)
 	destroyIcon(curIcon)
+	curIcon, nid.HIcon, iconKey = 0, 0, ""
+}
+
+// exiting: Exit was chosen or Windows/the installer closes IPTray (UI thread).
+var exiting bool
+
+// beginExit removes the icon at once and puts the user's own time zone and
+// formats back in the background (restore), or only waits for a change in
+// progress (installer). The window keeps answering meanwhile; it is
+// destroyed when that is done, after at most a minute.
+func beginExit(restore bool) {
+	if exiting {
+		return
+	}
+	exiting = true
+	closeSettings()
+	removeTrayIcon()
+	go func() {
+		done := make(chan []string, 1)
+		go func() {
+			if restore {
+				done <- followStop()
+			} else {
+				followHalt()
+				done <- nil
+			}
+		}()
+		select {
+		case failed := <-done:
+			if len(failed) > 0 {
+				windows.MessageBox(0, utf16ptr("IPTray couldn't put back your own "+strings.Join(failed, "\n")+
+					"\n\nPlease set it in Windows Settings › Time & language."), utf16ptr(appName), 0x30|0x10000)
+			}
+		case <-time.After(time.Minute):
+		}
+		pPostMessageW.Call(uintptr(hwnd), WM_EXITDONE, 0, 0)
+	}()
 }
 
 // updateIconAndTip re-renders the badge and tooltip from current state (UI
@@ -614,21 +659,25 @@ func updateIconAndTip() {
 	var bg color.RGBA
 	var text, tip string
 	switch {
+	case getCfg().BadProxy != "":
+		// a mistake in the settings, not the network: say so
+		text, bg, fg = "!", styleErrorBG, styleErrorFG
+		tip = buildTooltip([]string{appName, "Settings problem: the proxy is not valid", "Open Settings from the menu to fix it."})
 	case !has && lastErr == "":
 		text, bg = "--", styleLoadingBG
 		tip = buildTooltip([]string{appName, "Checking your IP…"})
 	case !has:
 		text, bg, fg = "!", styleErrorBG, styleErrorFG
-		tip = buildTooltip([]string{appName, "No connection"}, shortError(lastErr))
+		tip = buildTooltip([]string{appName, "No internet connection", "Retrying…"})
 	default:
 		code := strings.ToUpper(info.CountryCode)
-		if code == "" {
-			code = "??"
-		}
 		text, bg = code, countryColor(code)
+		if code == "" || geoFailed || !info.known() {
+			text, bg = "?", styleLoadingBG // no country: never a country-like colour
+		}
 		loc := info.shortLocation()
-		if geoFailed {
-			loc = "Location unknown (retrying)"
+		if geoFailed || !info.known() {
+			loc = "Location unknown – retrying"
 		}
 		var first []string
 		var extra []string
@@ -636,11 +685,11 @@ func updateIconAndTip() {
 		case lastErr != "":
 			stale = true
 			bg, fg = styleStaleBG, styleStaleFG
-			first = []string{"OFFLINE – last known:", info.IP, loc}
+			first = []string{appName + " – offline", "Last known: " + info.IP, loc}
 		default:
 			if leak, c := ipv6Leak(info, v6); leak {
 				warn = true
-				first = []string{"⚠ IPv6 shows another country: " + c}
+				first = []string{ipv6Warning(c)}
 			}
 			if checking {
 				first = append(first, "Network changed – rechecking…")
@@ -650,7 +699,7 @@ func updateIconAndTip() {
 			}
 			first = append(first, info.IP, loc)
 			if fallback {
-				extra = append(extra, "(checked via fallback route)")
+				extra = append(extra, "(checked through IPTray's own connection)")
 			}
 		}
 		tip = buildTooltip(first, append([]string{info.ISP}, extra...)...)
@@ -691,22 +740,64 @@ func updateIconAndTip() {
 
 var (
 	menuOpen       bool
-	pendingBalloon *[2]string
+	pendingBalloon *balloon
 )
 
 // showBalloon shows a quiet toast. Toasts about changes use NIF_REALTIME so a
 // burst of VPN switches can't queue up toasts with out-of-date IPs.
-func showBalloon(title, text string) {
-	if menuOpen {
-		pendingBalloon = &[2]string{title, text} // never over the open menu
+func showBalloon(title, text string) { queueBalloon(balloon{title, text, false}) }
+
+// showWarning: a failure. Not "realtime", so Windows keeps it until it can
+// be shown, and with the warning icon.
+func showWarning(title, text string) { queueBalloon(balloon{title, text, true}) }
+
+type balloon struct {
+	title, text string
+	warn        bool
+}
+
+func queueBalloon(b balloon) {
+	if exiting {
 		return
 	}
-	setUTF16(nid.SzInfoTitle[:], title)
-	setUTF16(nid.SzInfo[:], text)
+	if menuOpen { // never over the open menu or a dialog; shown when it closes
+		if p := pendingBalloon; p != nil { // keep both: the newer title, all lines
+			b.text = p.text + "\n" + b.text
+			b.warn = b.warn || p.warn
+		}
+		pendingBalloon = &b
+		return
+	}
+	setUTF16(nid.SzInfoTitle[:], b.title)
+	setUTF16(nid.SzInfo[:], b.text)
 	nid.DwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME
 	nid.UFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO | NIF_REALTIME
+	if b.warn {
+		nid.DwInfoFlags = NIIF_WARNING | NIIF_NOSOUND
+		nid.UFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO
+	}
 	pShellNotifyIconW.Call(NIM_MODIFY, uintptr(unsafe.Pointer(&nid)))
 	nid.UFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+}
+
+// modalBox is a MessageBox that blocks the tray menu while it is open.
+func modalBox(owner uintptr, text, title string, flags uint32) int32 {
+	modalBegin()
+	defer modalEnd()
+	r, _ := windows.MessageBox(windows.HWND(owner), utf16ptr(text), utf16ptr(title), flags)
+	return r
+}
+
+// modalBegin / modalEnd surround the menu and every dialog: no second menu
+// or dialog opens meanwhile, and toasts wait until it is closed.
+func modalBegin() { menuOpen = true }
+
+func modalEnd() {
+	menuOpen = false
+	if b := pendingBalloon; b != nil {
+		pendingBalloon = nil
+		queueBalloon(*b)
+	}
 }
 
 // onRefresh runs on the UI thread after a check finished.
@@ -737,8 +828,18 @@ var lastToast toastShown
 // onFollowToast shows what "Follow my location" changed (UI thread). Right
 // after a location toast both go into one, or the second would replace the first.
 func onFollowToast() {
-	lines := takeFollowToasts()
-	if len(lines) == 0 || getCfg().Notify == "off" {
+	settingsRefreshNote()
+	lines, warns := takeFollowToasts()
+	if getCfg().Notify == "off" {
+		lines = nil
+	}
+	if len(warns) > 0 {
+		// failures always show (even with notify=off): the user must know
+		// their clock or formats did not change, or did not come back
+		showWarning("Follow my location", strings.Join(append(lines, warns...), "\n"))
+		return
+	}
+	if len(lines) == 0 {
 		return
 	}
 	text := strings.Join(lines, "\n")
@@ -791,6 +892,7 @@ type notifyIconIdentifier struct {
 
 // showMenu opens the menu at *at, or at the mouse cursor when at is nil.
 func showMenu(at *POINT) {
+	reloadConfigIfChanged() // an edit of iptray.ini shows at once, whatever the interval
 	st.mu.Lock()
 	s := struct {
 		info, v6                        Info
@@ -803,37 +905,48 @@ func showMenu(at *POINT) {
 
 	menu, _, _ := pCreatePopupMenu.Call()
 	details, _, _ := pCreatePopupMenu.Call()
-	add := func(m uintptr, flags uintptr, id uintptr, text string) {
-		pAppendMenuW.Call(m, flags, id, uintptr(unsafe.Pointer(utf16ptr(text))))
+	// item: a fixed label, may hold an "&" access key. add / note: text that
+	// may come from the network ("AT&T"): every "&" is shown as it is.
+	item := func(m uintptr, flags uintptr, id uintptr, label string) {
+		pAppendMenuW.Call(m, flags, id, uintptr(unsafe.Pointer(utf16ptr(label))))
 	}
+	add := func(m uintptr, flags uintptr, id uintptr, text string) { item(m, flags, id, menuText(text)) }
 	note := func(m uintptr, text string) { add(m, MF_STRING|MF_GRAYED, 0, truncate(text, 80)) }
-	popup := func(m, sub uintptr, text string) {
-		pAppendMenuW.Call(m, MF_POPUP, sub, uintptr(unsafe.Pointer(utf16ptr(text))))
+	popup := func(m, sub uintptr, label string) {
+		pAppendMenuW.Call(m, MF_POPUP, sub, uintptr(unsafe.Pointer(utf16ptr(label))))
 	}
+	badSettings := getCfg().BadProxy != ""
 
 	// 1. status: what you need at a glance; warnings only when there is one.
 	// Everything technical is under "Details".
-	note(menu, appName+" "+appVersion)
-	add(menu, MF_SEPARATOR, 0, "")
+	if badSettings {
+		item(menu, MF_STRING, idSettings, "⚠ The proxy in Settings is not valid – fix it…")
+		add(menu, MF_SEPARATOR, 0, "")
+	}
+	ago := humanAgo(time.Since(s.updated))
 	if s.has {
-		add(menu, MF_STRING, idCopyIP, "IP:  "+s.info.IP+"\tCopy")
-		loc := s.info.Location()
-		if s.geoFailed {
-			loc = "Location lookup failed (retrying)"
+		known := !s.geoFailed && s.info.known()
+		ipLabel := "IP:  "
+		if s.lastErr != "" {
+			ipLabel = "Last IP:  "
 		}
-		add(menu, MF_STRING, idCopyAll, loc+"\tCopy all")
+		add(menu, MF_STRING, idCopyIP, ipLabel+s.info.IP+"\tCopy")
+		if known {
+			add(menu, MF_STRING, idCopyAll, s.info.Location()+"\tCopy all")
+		} else {
+			note(menu, "Location unknown – retrying")
+		}
 		if s.info.ISP != "" {
 			note(menu, s.info.ISP)
 		}
-		ago := time.Since(s.updated).Round(time.Second)
-		if s.lastErr != "" {
-			note(menu, fmt.Sprintf("⚠ Offline – last successful check %s ago", ago))
+		if s.lastErr != "" && !badSettings {
+			add(menu, MF_STRING, idRefresh, "⚠ No connection – last checked "+ago)
 		}
 		if leak, c := ipv6Leak(s.info, s.v6); leak {
-			note(menu, "⚠ IPv6 shows "+c+" – IPv6 may bypass the VPN")
+			add(menu, MF_STRING, idDiag, ipv6Warning(c))
 		}
 		if s.fallback {
-			note(menu, "⚠ Checked via a fallback route (see Details)")
+			note(menu, "⚠ Checked through IPTray's own connection (see Details)")
 		}
 		if !s.geoFailed && zoneDiffers(s.info.TimeZone, time.Now(), localOffset()) {
 			note(menu, timeThere(s.info.TimeZone, time.Now()))
@@ -842,7 +955,7 @@ func showMenu(at *POINT) {
 		if s.lastErr != "" {
 			note(details, "Error: "+shortError(s.lastErr))
 		} else {
-			note(details, fmt.Sprintf("Checked %s ago", ago))
+			note(details, "Checked "+ago)
 		}
 		if s.v6.IP != "" {
 			v6 := "IPv6: " + s.v6.IP
@@ -859,21 +972,18 @@ func showMenu(at *POINT) {
 		if s.info.Votes != "" {
 			note(details, "Sources disagree: "+s.info.Votes)
 		}
-		via := "Via: " + s.route
-		if s.fallback {
-			via = "Via FALLBACK: " + s.route
-		}
-		note(details, via)
+		note(details, "Checked through: "+s.route)
 		if s.ipNote != "" {
 			note(details, s.ipNote)
 		}
 		if s.pacNt != "" {
 			note(details, s.pacNt)
 		}
-	} else if s.lastErr != "" {
-		note(menu, "⚠ No connection")
-		note(menu, "Error: "+shortError(s.lastErr))
-	} else {
+	} else if s.lastErr != "" && !badSettings {
+		add(menu, MF_STRING, idRefresh, "⚠ No internet connection – try again")
+		item(menu, MF_STRING, idDiag, "Run diagnostics")
+		note(details, "Error: "+shortError(s.lastErr))
+	} else if !badSettings {
 		note(menu, "Checking…")
 	}
 	if s.proxyDsc != "" {
@@ -888,24 +998,28 @@ func showMenu(at *POINT) {
 	if s.has && s.lastErr == "" && !s.geoFailed && s.info.known() {
 		fix = correctionTarget(s.info)
 		sub, _, _ := pCreatePopupMenu.Call()
+		// with a proxy set in Windows the VPN is most likely on: then the
+		// one-click "It's really <home>" would hide the VPN, so it is not offered
+		noProxy := s.proxyDsc == "" || s.proxyDsc == "none (direct)"
 		if fix.active {
-			note(sub, "Corrected for "+fix.label)
+			note(sub, "Shown as "+s.info.Country+" (your correction for "+fix.label+")")
 			add(sub, MF_STRING, idFixRemove, "Remove my correction")
 		} else if fix.target != "" {
+			note(sub, "Only with your VPN turned off!")
 			note(sub, "This network: "+fix.label)
-			if r := windowsRegion(); r != "" && !strings.EqualFold(r, s.info.CountryCode) {
+			if r := windowsRegion(); r != "" && noProxy && !strings.EqualFold(r, s.info.CountryCode) {
 				fix.regionCode, fix.regionName = r, countryName(r)
 				add(sub, MF_STRING, idFixRegion, "It's really "+fix.regionName+" (your Windows region)")
 			}
 			add(sub, MF_STRING, idFixOther, "Another country…")
 		}
 		if fix.target != "" {
-			popup(menu, sub, "Wrong country?")
+			popup(menu, sub, "&Wrong country?")
 		} else {
 			pDestroyMenu.Call(sub)
 		}
 	}
-	add(menu, MF_STRING, idRefresh, "Refresh now")
+	item(menu, MF_STRING, idRefresh, "&Check now")
 	add(menu, MF_SEPARATOR, 0, "")
 
 	// 3. "Follow my location": Windows settings that follow the IP
@@ -917,16 +1031,27 @@ func showMenu(at *POINT) {
 		}
 		return MF_STRING
 	}
-	add(follow, checked(c.TimeZone), idFollowTZ, "Time zone")
-	add(follow, checked(c.DateFormat), idFollowFormats, "Date && number formats")
+	item(follow, checked(c.TimeZone), idFollowTZ, "&Time zone")
+	item(follow, checked(c.DateFormat), idFollowFormats, "Date, time && number &formats")
 	add(follow, MF_SEPARATOR, 0, "")
 	tzi, lci := tzFollower.info(), localeFollower.info()
 	warn := false
+	if r := windowsRegion(); r != "" {
+		note(follow, "Home: "+countryName(r)+" (your Windows region)")
+	} else {
+		note(follow, "Home: not set in Windows (Region settings)")
+	}
 	if tzi.current != "" {
 		note(follow, "Time zone: "+tzDisplay(tzi.current))
+		if tzi.original != "" && !sameZone(tzi.original, tzi.current) {
+			note(follow, "      yours: "+tzDisplay(tzi.original))
+		}
 	}
 	if lci.current != "" {
 		note(follow, "Formats: "+localeDisplay(lci.current))
+		if lci.original != "" && !sameLocale(lci.original, lci.current) {
+			note(follow, "      yours: "+localeDisplay(lci.original))
+		}
 	}
 	for _, e := range []string{tzi.err, lci.err} {
 		if e != "" {
@@ -939,9 +1064,9 @@ func showMenu(at *POINT) {
 	}
 	if anySaved() {
 		add(follow, MF_SEPARATOR, 0, "")
-		add(follow, MF_STRING, idFollowRestore, "Restore my settings")
+		item(follow, MF_STRING, idFollowRestore, "Turn off and put my own back")
 	}
-	followTitle := "Follow my location"
+	followTitle := "&Follow my location"
 	if warn {
 		followTitle += "  ⚠"
 	}
@@ -949,12 +1074,14 @@ func showMenu(at *POINT) {
 
 	// 4. the rest
 	add(details, MF_SEPARATOR, 0, "")
-	add(details, MF_STRING, idOpenWeb, "Open ipinfo.io in browser")
-	add(details, MF_STRING, idDiag, "Diagnose…")
-	popup(menu, details, "Details")
-	add(menu, MF_STRING, idSettings, "Settings…")
+	item(details, MF_STRING, idOpenWeb, "Open ipinfo.io in browser")
+	item(details, MF_STRING, idDiag, "Run diagnostics")
+	add(details, MF_SEPARATOR, 0, "")
+	note(details, appName+" "+appVersion)
+	popup(menu, details, "&Details")
+	item(menu, MF_STRING, idSettings, "&Settings…")
 	add(menu, MF_SEPARATOR, 0, "")
-	add(menu, MF_STRING, idExit, "Exit")
+	item(menu, MF_STRING, idExit, "E&xit")
 	if s.has {
 		pSetMenuDefaultItem.Call(menu, idCopyIP, 0) // bold IP line
 	}
@@ -966,7 +1093,7 @@ func showMenu(at *POINT) {
 		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	}
 	pSetForegroundWindow.Call(uintptr(hwnd)) // required so the menu closes on outside click
-	menuOpen = true
+	modalBegin()
 	var r uintptr
 	if iconRect != nil {
 		tp := tpmParams{rcExclude: *iconRect}
@@ -978,14 +1105,9 @@ func showMenu(at *POINT) {
 			uintptr(pt.X), uintptr(pt.Y), 0, uintptr(hwnd), 0)
 	}
 	cmd := uintptr(uint32(r))
-	menuOpen = false
 	pPostMessageW.Call(uintptr(hwnd), WM_NULL, 0, 0)
 	pDestroyMenu.Call(menu)
-	if pendingBalloon != nil {
-		b := pendingBalloon
-		pendingBalloon = nil
-		showBalloon(b[0], b[1])
-	}
+	modalEnd()
 
 	switch cmd {
 	case idCopyIP:
@@ -1011,10 +1133,10 @@ func showMenu(at *POINT) {
 		}
 		// menuOpen blocks a second menu/dialog while this one is up (MessageBox
 		// runs its own message loop, so tray clicks still arrive)
-		menuOpen = true
+		modalBegin()
 		r, _ := windows.MessageBox(windows.HWND(hwnd), utf16ptr(q), utf16ptr(appName),
 			0x04|0x20|0x100|0x10000|0x40000 /*YESNO|QUESTION|DEFBUTTON2|SETFOREGROUND|TOPMOST*/)
-		menuOpen = false
+		modalEnd()
 		if r != 6 {
 			break
 		}
@@ -1044,6 +1166,16 @@ func showMenu(at *POINT) {
 		value := "off"
 		if on {
 			value = "on"
+			what := "time zone"
+			if cmd == idFollowFormats {
+				what = "date, time and number formats"
+			}
+			q := "IPTray will change the Windows " + what + " to match the country of your IP, after it was seen on two checks.\n\n" +
+				"Your own settings are saved first. They come back when your IP is in your home country (your Windows region) again, " +
+				"when you turn this off, or when you exit IPTray.\n\nTurn it on?"
+			if modalBox(uintptr(hwnd), q, appName+" – Follow my location", 0x04|0x20|0x10000 /*YESNO|QUESTION|SETFOREGROUND*/) != 6 {
+				break
+			}
 		}
 		if err := editConfig(func(ini string) string { return withSetting(ini, key, value) }); err != nil {
 			showBalloon("Can't save the setting", err.Error())
@@ -1053,6 +1185,7 @@ func showMenu(at *POINT) {
 		settingsApplied(old, getCfg())
 	case idFollowRestore:
 		old := getCfg()
+		followRestoreNow(postFollowToast) // first, so no check drops the backup before it
 		if err := editConfig(func(ini string) string {
 			return withSetting(withSetting(ini, "timezone", "off"), "dateformat", "off")
 		}); err != nil {
@@ -1061,7 +1194,6 @@ func showMenu(at *POINT) {
 		}
 		reloadConfigIfChanged()
 		settingsApplied(old, getCfg())
-		followRestoreNow()
 	case idRefresh:
 		requestRefresh()
 	case idOpenWeb:
@@ -1072,7 +1204,7 @@ func showMenu(at *POINT) {
 		if !diagRunning.CompareAndSwap(false, true) {
 			break // already running
 		}
-		showBalloon("Diagnose", "Running checks… the report opens when done.")
+		showBalloon("Diagnostics", "Running checks… the report opens when done.")
 		go func() {
 			defer diagRunning.Store(false)
 			path := writeDiagReport()
@@ -1082,9 +1214,7 @@ func showMenu(at *POINT) {
 			pPostMessageW.Call(uintptr(hwnd), WM_OPENFILE, 0, 0)
 		}()
 	case idExit:
-		closeSettings()
-		followStop() // your own time zone and formats come back
-		pDestroyWindow.Call(uintptr(hwnd))
+		beginExit(true)
 	}
 }
 
@@ -1119,7 +1249,7 @@ func wndProc(h windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		if p != "" {
 			openURL(p)
 		} else {
-			showBalloon("Diagnose", "Could not write the report file (no writable folder).")
+			showBalloon("Diagnostics", "Could not write the report file (no writable folder).")
 		}
 		return 0
 	case WM_TIMER:
@@ -1138,13 +1268,27 @@ func wndProc(h windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		updateIconAndTip()
 		return 0
 	case WM_CLOSE:
+		// the installer or uninstaller closes IPTray: finish a change in
+		// progress, keep the backup (the uninstaller restores it itself)
+		beginExit(false)
+		return 0
+	case WM_EXITDONE:
 		pDestroyWindow.Call(uintptr(h))
+		return 0
+	case WM_QUERYENDSESSION:
+		return 1
+	case WM_ENDSESSION:
+		if wParam != 0 {
+			// Windows is shutting down or signing out: wait for a change in
+			// progress, keep the backup; IPTray continues from it next time
+			followHalt()
+		}
 		return 0
 	case WM_DESTROY:
 		pPostQuitMessage.Call(0)
 		return 0
 	}
-	if taskbarCreate != 0 && msg == taskbarCreate {
+	if taskbarCreate != 0 && msg == taskbarCreate && !exiting {
 		// Explorer (re)started: re-add our icon, re-rendered for the current DPI
 		iconKey = ""
 		updateIconAndTip()

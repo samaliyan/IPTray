@@ -22,6 +22,7 @@ const (
 	mbYesNo        = 0x04
 	mbIconInfo     = 0x40
 	mbIconQuest    = 0x20
+	mbIconWarn     = 0x30
 	mbRight        = 0x00080000
 	mbRTLReading   = 0x00100000
 	idYes          = 6
@@ -51,7 +52,8 @@ func msgBoxLocal(fa, en string, flags uint32) int32 {
 // to but waits a little longer afterwards. Keep both in mind when editing.
 func closeRunningInstance() {
 	cls := uintptr(unsafe.Pointer(utf16ptr(windowClass)))
-	for i := 0; i < 50; i++ {
+	// up to 15 s: IPTray first finishes a time zone / format change in progress
+	for i := 0; i < 150; i++ {
 		h, _, _ := pFindWindowW.Call(cls, 0)
 		if h == 0 {
 			return
@@ -62,7 +64,7 @@ func closeRunningInstance() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	// still running: force it (never kills ourselves: /FI excludes our PID)
-	k := exec.Command("taskkill.exe", "/F", "/IM", appName+".exe", "/FI", fmt.Sprintf("PID ne %d", os.Getpid()))
+	k := exec.Command(sysExe("taskkill.exe"), "/F", "/IM", appName+".exe", "/FI", fmt.Sprintf("PID ne %d", os.Getpid()))
 	k.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	k.Run()
 	time.Sleep(500 * time.Millisecond)
@@ -80,8 +82,12 @@ func runUninstall() {
 		return
 	}
 	closeRunningInstance()
-	followStop()                                        // the user's own time zone and formats back
-	registry.DeleteKey(registry.CURRENT_USER, stateKey) // IPTray's saved state
+	if failed := followStop(); len(failed) > 0 { // the user's own time zone and formats back
+		msgBoxLocal("IPTray نتوانست این تنظیمات شما را برگرداند:\n"+strings.Join(failed, "\n")+"\n\nلطفاً در تنظیمات ویندوز (Time & language) درستش کنید.",
+			"IPTray couldn't put back your own:\n"+strings.Join(failed, "\n")+"\n\nPlease set it in Windows Settings › Time & language.", mbIconWarn)
+	}
+	registry.DeleteKey(registry.CURRENT_USER, localeBackupKey) // subkey first: DeleteKey isn't recursive
+	registry.DeleteKey(registry.CURRENT_USER, stateKey)        // IPTray's saved state
 
 	// startup entry (only if it points to this installation)
 	if k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE|registry.SET_VALUE); err == nil {
@@ -101,14 +107,29 @@ func runUninstall() {
 	// folder two seconds after we exit. Only ever remove IPTray's own folder.
 	installDir := filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", appName)
 	if os.Getenv("LOCALAPPDATA") != "" && strings.EqualFold(filepath.Clean(dir), installDir) {
-		cmd := exec.Command("cmd.exe")
+		sys := sysExe("")
+		if strings.Contains(dir, "%") || sys == "" {
+			return // cmd would expand %…%; leave the folder rather than risk it
+		}
+		cmd := exec.Command(sysExe("cmd.exe"))
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			HideWindow:    true,
 			CreationFlags: createNoWindow,
 			// raw command line: cmd.exe does its own (non-standard) quote parsing
-			CmdLine: `cmd.exe /c ping 127.0.0.1 -n 3 >nul & rmdir /s /q "` + dir + `"`,
+			// /s /c "…": cmd removes exactly the outer quotes, the inner ones stay
+			CmdLine: `cmd.exe /s /c ""` + sysExe("ping.exe") + `" 127.0.0.1 -n 3 >nul & rmdir /s /q "` + dir + `""`,
 		}
-		cmd.Dir = os.TempDir()
+		cmd.Dir = sys // never the current folder: cmd looks for programs there first
 		cmd.Start()
 	}
+}
+
+// sysExe is the full path of a Windows tool (never one found by PATH or in
+// the current folder); "" gives the System32 folder itself.
+func sysExe(name string) string {
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(sys, name)
 }

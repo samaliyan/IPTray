@@ -13,14 +13,22 @@ import (
 // tzTarget is the Windows time zone for a location ("" = unknown: leave the
 // clock alone). The services' own time zone wins; without one (or after a
 // correction, which drops it) only countries with a single time zone qualify.
-func tzTarget(info Info) string {
+func tzTarget(info Info) string { return tzTargetWith(info, nil) }
+
+// tzTargetWith only returns zones known() accepts (nil: any): an older
+// Windows may lack a newer zone, then the country's main zone is used.
+func tzTargetWith(info Info, known func(string) bool) string {
 	if !info.known() {
 		return ""
 	}
-	if w, ok := ianaToWindows[info.TimeZone]; ok && info.TimeZone != "" {
+	ok := func(z string) bool { return z != "" && (known == nil || known(z)) }
+	if w := ianaToWindows[info.TimeZone]; info.TimeZone != "" && ok(w) {
 		return w
 	}
-	return countryWindowsZone[strings.ToUpper(info.CountryCode)]
+	if w := countryWindowsZone[strings.ToUpper(info.CountryCode)]; ok(w) {
+		return w
+	}
+	return ""
 }
 
 // sameZone compares Windows time zone IDs. A switched-off daylight saving

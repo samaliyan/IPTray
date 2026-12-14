@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bufio"
+	"errors"
 	"net"
 	"net/url"
 	"os"
@@ -77,7 +77,7 @@ const overrideSource = "your correction (iptray.ini)"
 
 const defaultIni = `; IPTray settings  (saved changes are picked up automatically)
 
-; interval: seconds between IP checks (default 10, minimum 3)
+; interval: seconds between IP checks (default 10, from 3 to 3600)
 interval=10
 
 ; method: how the IP is checked
@@ -97,9 +97,9 @@ proxy=
 ;   off     = never
 notify=country
 
-; ipcheck: which https:// site(s) to ask for your IP; the first is used, the
-; others only if it fails (one per line).
-; Leave commented to use the defaults (api.ipify.org, ipv4.icanhazip.com, ...).
+; ipcheck: which https:// sites to ask for your IP (one per line). Two are
+; asked at once and must agree; the others are used when one fails.
+; Leave commented to use the built-in list.
 ;   ipcheck=https://api.ipify.org
 
 ; override: correct the country of an IP range or of a whole network (ASN),
@@ -180,6 +180,9 @@ func reloadConfigIfChanged() bool {
 		return false
 	}
 	c, rerr := parseConfigFile(path)
+	if rerr != nil && os.IsNotExist(rerr) && err == nil {
+		rerr = errors.New("replaced while reading") // an editor saving: not "no file"
+	}
 	if rerr != nil && !os.IsNotExist(rerr) {
 		// exists but can't be read right now (locked by antivirus/backup):
 		// keep the current settings and try again next time — never fall
@@ -251,15 +254,20 @@ func decodeIni(b []byte) string {
 
 func parseConfigFile(path string) (Config, error) {
 	b, err := os.ReadFile(path)
+	for i := 0; i < 5 && err != nil && !os.IsNotExist(err); i++ {
+		time.Sleep(100 * time.Millisecond) // briefly locked (antivirus, backup)
+		b, err = os.ReadFile(path)
+	}
 	if err != nil {
 		return parseConfig(nil), err
 	}
-	var lines []string
-	sc := bufio.NewScanner(strings.NewReader(decodeIni(b)))
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
-	}
-	return parseConfig(lines), nil
+	return parseConfig(iniLines(decodeIni(b))), nil
+}
+
+// iniLines splits on any line ending (CRLF, LF, and old Mac CR), with no
+// limit on a line's length.
+func iniLines(s string) []string {
+	return strings.Split(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), "\n")
 }
 
 func parseConfig(lines []string) Config {
@@ -278,9 +286,7 @@ func parseConfig(lines []string) Config {
 		switch k {
 		case "interval":
 			if n, err := strconv.Atoi(v); err == nil {
-				if n < 3 {
-					n = 3
-				}
+				n = max(minInterval, min(n, maxInterval)) // same limits as the Settings window
 				cfg.Interval = time.Duration(n) * time.Second
 			}
 		case "method":
@@ -416,6 +422,23 @@ func parseOnOff(v string) (value, ok bool) {
 // Comments and every other line stay as they are.
 func withSetting(ini, key, value string) string {
 	return withSettingLines(ini, key, []string{value})
+}
+
+// settingLines returns the values of all active key= lines, as written.
+func settingLines(ini, key string) []string {
+	var out []string
+	for _, l := range strings.Split(ini, "\n") {
+		t := strings.TrimSpace(strings.TrimPrefix(l, "\ufeff"))
+		if t == "" || t[0] == ';' || t[0] == '#' {
+			continue
+		}
+		if k, v, ok := strings.Cut(t, "="); ok && strings.EqualFold(strings.TrimSpace(k), key) {
+			if v = strings.TrimSpace(v); v != "" {
+				out = append(out, v)
+			}
+		}
+	}
+	return out
 }
 
 // withSettingLines is withSetting for keys that may appear several times

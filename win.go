@@ -36,6 +36,10 @@ const (
 	WM_FOLLOW   = WM_APP + 5 // "Follow my location" changed something: a toast is waiting
 
 	WM_SHOWSETTINGS = WM_APP + 6 // posted by a second instance started with --settings
+	WM_EXITDONE     = WM_APP + 7 // the exit restore is done: close the window
+
+	WM_QUERYENDSESSION = 0x0011
+	WM_ENDSESSION      = 0x0016
 
 	NIM_ADD    = 0x0
 	NIM_MODIFY = 0x1
@@ -353,8 +357,10 @@ func openURL(u string) {
 
 // windowsRegion is the 2-letter country of the Windows "Region" setting
 // ("" if unknown or not a country, e.g. "001" = World).
+var pGetUserDefaultGeoName = kernel32.NewProc("GetUserDefaultGeoName") // Windows 10 1709+
+
 func windowsRegion() string {
-	p := kernel32.NewProc("GetUserDefaultGeoName") // Windows 10 1709+
+	p := pGetUserDefaultGeoName
 	if p.Find() != nil {
 		return ""
 	}

@@ -181,3 +181,24 @@ func TestTimeZoneSetting(t *testing.T) {
 		t.Error("round trip")
 	}
 }
+
+func TestTZAliases(t *testing.T) {
+	for alias := range tzAliases {
+		if ianaToWindows[alias] == "" {
+			t.Errorf("%s has no Windows zone", alias)
+		}
+	}
+	if tzTarget(Info{IP: "1.1.1.1", Country: "Ukraine", CountryCode: "UA"}) != "FLE Standard Time" {
+		t.Error("UA needs a main zone")
+	}
+	// a zone this Windows lacks falls back to the country's main zone
+	got := tzTargetWith(Info{IP: "1.1.1.1", Country: "Ukraine", CountryCode: "UA", TimeZone: "Europe/Kyiv"},
+		func(z string) bool { return z != "FLE Standard Time" })
+	if got != "" {
+		t.Errorf("nothing known: %q", got)
+	}
+	got = tzTargetWith(Info{IP: "1.1.1.1", Country: "Iran", CountryCode: "IR", TimeZone: "Asia/Nowhere"}, nil)
+	if got != "Iran Standard Time" {
+		t.Errorf("country fallback: %q", got)
+	}
+}

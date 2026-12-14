@@ -117,27 +117,33 @@ func TestParseProxyValue(t *testing.T) {
 func TestSettingsForm(t *testing.T) {
 	ini := defaultIniText() + "override=AS1=IR,Iran\r\n"
 	c := parseConfig(strings.Split(ini, "\n"))
-	f := formFromConfig(c)
+	f := formFromConfig(c, ini)
+	orig := f
 	if f.Interval != "10" || f.Method != "system" || f.Notify != "country" || f.Overrides != "AS1=IR,Iran" || f.TimeZone || f.DateFormat {
 		t.Fatalf("form from defaults: %+v", f)
 	}
-	if fld, msg := f.validate(); msg != "" {
+	if fld, msg := f.validate(orig); msg != "" {
 		t.Fatalf("defaults must validate: %v %s", fld, msg)
 	}
-	// saving the unchanged form changes nothing that matters
-	if got := parseConfig(strings.Split(f.apply(ini), "\n")); got.Interval != c.Interval ||
-		got.Method != c.Method || len(got.Overrides) != 1 || got.TimeZone || got.DateFormat {
-		t.Errorf("round trip: %+v", got)
+	// saving the unchanged form changes nothing at all
+	if got := f.apply(ini, orig); got != ini {
+		t.Errorf("unchanged form rewrote the file:\n%s", got)
+	}
+	if f.edited(orig) {
+		t.Error("nothing was edited")
 	}
 
 	f.Interval, f.Method, f.Proxy, f.Notify = " 30 ", "builtin", "socks5://127.0.0.1:10808", "ip"
 	f.TimeZone, f.DateFormat = true, true
 	f.IPCheck = "https://api.ipify.org\r\n\r\n  https://v4.ident.me \r\nhttps://api.ipify.org"
 	f.Overrides = "AS1=IR,Iran\r\n203.0.113.0/24=tr"
-	if _, msg := f.validate(); msg != "" {
+	if _, msg := f.validate(orig); msg != "" {
 		t.Fatal(msg)
 	}
-	out := f.apply(ini)
+	if !f.edited(orig) {
+		t.Error("edited")
+	}
+	out := f.apply(ini, orig)
 	got := parseConfig(strings.Split(out, "\n"))
 	if got.Interval != 30*time.Second || got.Method != "builtin" || got.Proxy != "socks5://127.0.0.1:10808" ||
 		got.Notify != "ip" || !got.TimeZone || !got.DateFormat || len(got.IPCheck) != 2 || len(got.Overrides) != 2 {
@@ -162,21 +168,50 @@ func TestSettingsForm(t *testing.T) {
 		{func(f *settingsForm) { f.Overrides = "AS1=" }, fieldOverrides},
 		{func(f *settingsForm) { f.Overrides = "AS1=XX,Template" }, fieldOverrides},
 	} {
-		g := formFromConfig(parseConfig(nil))
+		g := formFromConfig(parseConfig(nil), "")
+		o := g
 		c.f(&g)
-		if fld, msg := g.validate(); fld != c.field || msg == "" {
+		if fld, msg := g.validate(o); fld != c.field || msg == "" {
 			t.Errorf("%+v: field %v msg %q, want field %v", g, fld, msg, c.field)
 		}
 	}
 }
 
 func TestBadProxyShownInForm(t *testing.T) {
-	f := formFromConfig(parseConfig([]string{"proxy=ftp://nope"}))
+	f := formFromConfig(parseConfig([]string{"proxy=ftp://nope"}), "")
 	if f.Proxy != "ftp://nope" {
 		t.Errorf("the invalid value must be shown so it can be fixed: %q", f.Proxy)
 	}
-	if fld, _ := f.validate(); fld != fieldProxy {
-		t.Error("and it must not validate")
+	if fld, _ := f.validate(f); fld != fieldProxy {
+		t.Error("and it must not validate, even unchanged (it stops every check)")
+	}
+}
+
+// Lines IPTray can't use are shown and kept; Save only writes what changed,
+// so a change made meanwhile from the menu is not undone.
+func TestSettingsFormKeepsAndMerges(t *testing.T) {
+	ini := "; mine\r\ninterval=10\r\nipcheck=http://my.lan/ip\r\noverride=AS1=XX,todo\r\ntimezone=off\r\n"
+	f := formFromConfig(parseConfig(strings.Split(ini, "\n")), ini)
+	if f.IPCheck != "http://my.lan/ip" || f.Overrides != "AS1=XX,todo" {
+		t.Fatalf("rejected lines must be shown: %q %q", f.IPCheck, f.Overrides)
+	}
+	orig := f
+	f.Interval = "20"
+	if _, msg := f.validate(orig); msg != "" {
+		t.Fatalf("untouched invalid lines must not block saving: %s", msg)
+	}
+	// meanwhile the menu turned the time zone on
+	now := withSetting(ini, "timezone", "on")
+	out := f.apply(now, orig)
+	for _, want := range []string{"interval=20", "ipcheck=http://my.lan/ip", "override=AS1=XX,todo", "timezone=on", "; mine"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	// a touched field is checked
+	f.IPCheck += "\r\nhttps://ok.example"
+	if fld, _ := f.validate(orig); fld != fieldIPCheck {
+		t.Error("an edited field with a bad line must not validate")
 	}
 }
 

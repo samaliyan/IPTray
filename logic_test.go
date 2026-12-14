@@ -254,6 +254,16 @@ func TestVersionInSync(t *testing.T) {
 	if !containsStr(string(sv), `"`+appVersion+`"`) {
 		t.Errorf("setup/version.go out of sync with %s", appVersion)
 	}
+	for _, p := range []string{"app.manifest", "setup.manifest"} {
+		b, _ := os.ReadFile(p)
+		if !containsStr(string(b), `name="IPTray" version="`+appVersion+`.0"`) &&
+			!containsStr(string(b), `version="`+appVersion+`.0"`) {
+			t.Errorf("%s: assemblyIdentity version is not %s.0", p, appVersion)
+		}
+	}
+	if cl, _ := os.ReadFile("CHANGELOG.md"); !containsStr(string(cl), "## "+appVersion) {
+		t.Errorf("CHANGELOG.md has no entry for %s", appVersion)
+	}
 }
 
 func containsStr(s, sub string) bool {

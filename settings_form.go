@@ -51,8 +51,10 @@ const (
 	maxInterval = 3600
 )
 
-// formFromConfig fills the window from the current settings.
-func formFromConfig(c Config) settingsForm {
+// formFromConfig fills the window from the current settings. ini is the
+// file's text: the ipcheck= and override= lines are shown as written, even
+// ones IPTray can't use, so nothing is hidden and nothing is lost on Save.
+func formFromConfig(c Config, ini string) settingsForm {
 	f := settingsForm{
 		Interval:   strconv.Itoa(int(c.Interval.Seconds())),
 		Method:     c.Method,
@@ -70,7 +72,39 @@ func formFromConfig(c Config) settingsForm {
 		ov = append(ov, o.String())
 	}
 	f.Overrides = strings.Join(ov, "\r\n")
+	if ini != "" {
+		f.IPCheck = strings.Join(settingLines(ini, "ipcheck"), "\r\n")
+		f.Overrides = strings.Join(settingLines(ini, "override"), "\r\n")
+	}
 	return f
+}
+
+// changed reports which fields differ from orig (what the window showed
+// when it opened). Only those are checked and written: a setting changed
+// meanwhile from the menu is not undone, and a line the user didn't touch
+// is never rewritten.
+func (f settingsForm) changed(orig settingsForm) map[string]bool {
+	lines := func(s string) string { return strings.Join(formLines(s), "\n") }
+	return map[string]bool{
+		"interval":   strings.TrimSpace(f.Interval) != strings.TrimSpace(orig.Interval),
+		"method":     f.Method != orig.Method,
+		"proxy":      strings.TrimSpace(f.Proxy) != strings.TrimSpace(orig.Proxy),
+		"notify":     f.Notify != orig.Notify,
+		"timezone":   f.TimeZone != orig.TimeZone,
+		"dateformat": f.DateFormat != orig.DateFormat,
+		"ipcheck":    lines(f.IPCheck) != lines(orig.IPCheck),
+		"override":   lines(f.Overrides) != lines(orig.Overrides),
+	}
+}
+
+// edited: the user changed something in the window.
+func (f settingsForm) edited(orig settingsForm) bool {
+	for _, c := range f.changed(orig) {
+		if c {
+			return true
+		}
+	}
+	return false
 }
 
 // formField names a field, so the window can put the cursor on a mistake.
@@ -84,44 +118,58 @@ const (
 	fieldOverrides
 )
 
-// validate returns the first mistake ("" = all fine) and its field.
-func (f settingsForm) validate() (formField, string) {
+// validate returns the first mistake in a changed field ("" = all fine)
+// and its field.
+func (f settingsForm) validate(orig settingsForm) (formField, string) {
+	ch := f.changed(orig)
 	n, err := strconv.Atoi(strings.TrimSpace(f.Interval))
-	if err != nil || n < minInterval || n > maxInterval {
-		return fieldInterval, fmt.Sprintf("\"Check every\" must be a number of seconds from %d to %d.", minInterval, maxInterval)
+	if ch["interval"] && (err != nil || n < minInterval || n > maxInterval) {
+		return fieldInterval, fmt.Sprintf("Check every: enter a number of seconds from %d to %d.", minInterval, maxInterval)
 	}
+	// the proxy always: an invalid one stops every check
 	if _, ok := parseProxyValue(f.Proxy); !ok {
 		return fieldProxy, "The proxy must look like socks5://127.0.0.1:10808 or http://127.0.0.1:10809 — or be empty."
 	}
 	for i, l := range formLines(f.IPCheck) {
-		if !validIPCheck(l) {
+		if ch["ipcheck"] && !validIPCheck(l) {
 			return fieldIPCheck, fmt.Sprintf("IP-check site %d is not an https:// address:\n%s", i+1, l)
 		}
 	}
 	for i, l := range formLines(f.Overrides) {
-		if _, ok := parseOverrideValue(l); !ok {
+		if _, ok := parseOverrideValue(l); ch["override"] && !ok {
 			return fieldOverrides, fmt.Sprintf("Correction %d is not valid:\n%s\n\nWrite it as AS64500=IR,Iran or 203.0.113.0/24=IR,Iran.", i+1, l)
 		}
 	}
 	return fieldNone, ""
 }
 
-// apply writes the form into the ini text; comments and unknown lines stay.
-func (f settingsForm) apply(ini string) string {
+// apply writes the changed fields into the ini text; comments, unknown
+// lines and every untouched setting stay as they are.
+func (f settingsForm) apply(ini string, orig settingsForm) string {
+	ch := f.changed(orig)
 	onOff := func(b bool) string {
 		if b {
 			return "on"
 		}
 		return "off"
 	}
-	ini = withSetting(ini, "interval", strings.TrimSpace(f.Interval))
-	ini = withSetting(ini, "method", f.Method)
-	ini = withSetting(ini, "proxy", strings.TrimSpace(f.Proxy))
-	ini = withSetting(ini, "notify", f.Notify)
-	ini = withSetting(ini, "timezone", onOff(f.TimeZone))
-	ini = withSetting(ini, "dateformat", onOff(f.DateFormat))
-	ini = withSettingLines(ini, "ipcheck", formLines(f.IPCheck))
-	ini = withSettingLines(ini, "override", formLines(f.Overrides))
+	set := func(key, value string) {
+		if ch[key] {
+			ini = withSetting(ini, key, value)
+		}
+	}
+	set("interval", strings.TrimSpace(f.Interval))
+	set("method", f.Method)
+	set("proxy", strings.TrimSpace(f.Proxy))
+	set("notify", f.Notify)
+	set("timezone", onOff(f.TimeZone))
+	set("dateformat", onOff(f.DateFormat))
+	if ch["ipcheck"] {
+		ini = withSettingLines(ini, "ipcheck", formLines(f.IPCheck))
+	}
+	if ch["override"] {
+		ini = withSettingLines(ini, "override", formLines(f.Overrides))
+	}
 	return ini
 }
 

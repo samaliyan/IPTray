@@ -3,6 +3,8 @@ package main
 // Pure decision logic, kept free of Windows calls so it can be unit-tested.
 
 import (
+	"fmt"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -215,14 +217,15 @@ type routePlan struct {
 //   - method=system (default)-> Windows network settings (same as the browser).
 //     A fallback is added only when it cannot give a *different* answer than
 //     the browser would: via the same manual proxy, or direct when Windows has
-//     no proxy at all. With a PAC script there is no fallback: going direct
+//     no proxy at all. With a PAC script or "Automatically detect settings"
+//     (WPAD) there is no fallback: going direct
 //     could show the real IP while the browser uses the VPN.
 func planRoutes(c Config, ps ProxySettings) []routePlan {
 	if c.BadProxy != "" {
 		return nil // caller reports "invalid proxy= in iptray.ini"
 	}
 	if c.Proxy != "" {
-		return []routePlan{{kind: routeBuiltin, proxy: c.Proxy, name: "proxy from iptray.ini (" + c.Proxy + ")"}}
+		return []routePlan{{kind: routeBuiltin, proxy: c.Proxy, name: "proxy from iptray.ini (" + redactProxy(c.Proxy) + ")"}}
 	}
 	static := ps.StaticProxyURL()
 	builtin := routePlan{kind: routeBuiltin, proxy: static, name: "built-in, direct"}
@@ -233,7 +236,7 @@ func planRoutes(c Config, ps ProxySettings) []routePlan {
 		return []routePlan{builtin}
 	}
 	plans := []routePlan{{kind: routeWindows, name: "Windows network settings (same as browser)"}}
-	if ps.PACURL == "" {
+	if ps.PACURL == "" && !ps.AutoDetect {
 		builtin.fallback = true
 		builtin.name += " (fallback)"
 		plans = append(plans, builtin)
@@ -313,11 +316,7 @@ func buildTooltip(required []string, optional ...string) string {
 		}
 	}
 	if utf16Len(tip) > tooltipMax {
-		r := []rune(tip)
-		for len(r) > 0 && utf16Len(string(r))+1 > tooltipMax {
-			r = r[:len(r)-1]
-		}
-		tip = string(r) + "…"
+		tip = cutUTF16(tip, tooltipMax-1) + "…"
 	}
 	return tip
 }
@@ -355,11 +354,23 @@ func utf16Fit(s string, max int) []uint16 {
 	if utf16Len(s) <= max {
 		return utf16.Encode([]rune(s))
 	}
-	r := []rune(s)
-	for len(r) > 0 && utf16Len(string(r))+1 > max {
-		r = r[:len(r)-1]
+	return utf16.Encode([]rune(cutUTF16(s, max-1) + "…"))
+}
+
+// cutUTF16 is the longest prefix of s that fits in max UTF-16 units (one pass).
+func cutUTF16(s string, max int) string {
+	n := 0
+	for i, r := range s {
+		w := 1
+		if r >= 0x10000 {
+			w = 2
+		}
+		if n+w > max {
+			return s[:i]
+		}
+		n += w
 	}
-	return utf16.Encode(append(r, '…'))
+	return s
 }
 
 // rebase: the user just added (corrected=true) or removed a correction — they
@@ -368,5 +379,37 @@ func (n *notifier) rebase(corrected bool) {
 	n.quietWant = 2
 	if corrected {
 		n.quietWant = 1
+	}
+}
+
+// redactProxy hides a password in a proxy address for the menu and the
+// diagnostics report ("socks5://me:xxxxx@host:1080").
+func redactProxy(p string) string {
+	if u, err := url.Parse(p); err == nil && u.User != nil {
+		return u.Redacted()
+	}
+	return p
+}
+
+// menuText shows text from the network or settings in a menu as it is
+// ("AT&T", not an underlined T).
+func menuText(s string) string { return strings.ReplaceAll(s, "&", "&&") }
+
+// ipv6Warning is the one wording of the IPv6 leak, everywhere.
+func ipv6Warning(country string) string {
+	return "⚠ IPv6 is not protected by the VPN (shows " + country + ")"
+}
+
+// humanAgo: "just now", "45 s ago", "3 min ago", "2 h ago".
+func humanAgo(d time.Duration) string {
+	switch {
+	case d < 2*time.Second:
+		return "just now"
+	case d < time.Minute:
+		return fmt.Sprintf("%d s ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%d min ago", int(d.Minutes()))
+	default:
+		return fmt.Sprintf("%d h ago", int(d.Hours()))
 	}
 }

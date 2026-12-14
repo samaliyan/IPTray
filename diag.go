@@ -24,14 +24,15 @@ func writeDiagReport() string {
 
 	var b strings.Builder
 	nl := "\r\n"
-	fmt.Fprintf(&b, "IPTray %s diagnostic report   %s%s%s", appVersion, time.Now().Format("2006-01-02 15:04:05"), nl, nl)
+	fmt.Fprintf(&b, "IPTray %s diagnostic report   %s%s", appVersion, time.Now().Format("2006-01-02 15:04:05"), nl)
+	fmt.Fprintf(&b, "(This report contains your IP addresses. Proxy passwords are hidden.)%s%s", nl, nl)
 	fmt.Fprintf(&b, "Windows proxy settings:%s", nl)
 	fmt.Fprintf(&b, "  Use a proxy server : %v%s", ps.Enabled, nl)
 	fmt.Fprintf(&b, "  Proxy address      : %s%s", ps.Server, nl)
 	fmt.Fprintf(&b, "  Setup script (PAC) : %s%s", ps.PACURL, nl)
 	fmt.Fprintf(&b, "  Auto-detect        : %v%s", ps.AutoDetect, nl)
 	fmt.Fprintf(&b, "iptray.ini: method=%s proxy=%q notify=%s interval=%s%s",
-		c.Method, c.Proxy, c.Notify, c.Interval, nl)
+		c.Method, redactProxy(c.Proxy), c.Notify, c.Interval, nl)
 	if c.BadProxy != "" {
 		fmt.Fprintf(&b, "  !! invalid proxy= value: %q%s", c.BadProxy, nl)
 	}
@@ -53,7 +54,7 @@ func writeDiagReport() string {
 		routes = append(routes, named{"built-in via " + s, newGoFetcher(proxyURLOrNil(s))})
 	}
 	if c.Proxy != "" {
-		routes = append(routes, named{"built-in via iptray.ini proxy " + c.Proxy, newGoFetcher(proxyURLOrNil(c.Proxy))})
+		routes = append(routes, named{"built-in via iptray.ini proxy " + redactProxy(c.Proxy), newGoFetcher(proxyURLOrNil(c.Proxy))})
 	}
 	defer func() {
 		for _, r := range routes {

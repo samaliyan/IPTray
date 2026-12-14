@@ -14,12 +14,9 @@ package main
 // SetLocaleInfo, the API Windows' own region settings use.
 
 import (
-	"context"
 	"errors"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -70,6 +67,8 @@ var localeFollower = &follower{
 	drop:    func() { registry.DeleteKey(registry.CURRENT_USER, localeBackupKey) },
 	display: localeDisplay,
 	same:    sameLocale,
+	valid:   localeKnown,
+	store:   registryStore{},
 }
 
 // currentLocale is the user's regional format, e.g. "en-US". Read from the
@@ -129,14 +128,10 @@ func setLocale(name string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	// name is a validated plain locale name (letters, digits, '-')
-	cmd := exec.CommandContext(ctx, filepath.Join(sys, `WindowsPowerShell\v1.0\powershell.exe`),
-		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-		"-Command", "Set-Culture -CultureInfo '"+name+"'")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	out, err := cmd.CombinedOutput()
+	out, err := runHidden(30*time.Second, filepath.Join(sys, `WindowsPowerShell\v1.0\powershell.exe`),
+		"-NoProfile", "-NonInteractive",
+		"-Command", "International\\Set-Culture -CultureInfo '"+name+"'")
 	if now, _ := currentLocale(); sameLocale(now, name) {
 		broadcastIntlChange()
 		return nil

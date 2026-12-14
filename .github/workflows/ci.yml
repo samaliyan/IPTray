@@ -13,10 +13,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
+      - name: Build
+        run: bash build.sh # also needed by setup/, which embeds IPTray.exe
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
       - name: Vet (Windows)
         run: |
-          GOOS=windows GOARCH=amd64 go vet .
-      - name: Build
-        run: bash build.sh
+          GOOS=windows GOARCH=amd64 go vet . ./setup
