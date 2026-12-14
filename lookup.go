@@ -27,6 +27,7 @@ type Info struct {
 	ASN         string // network number, e.g. "AS29049" ("" if unknown)
 	Source      string // provider(s) that agreed on the country
 	Votes       string // e.g. "ipinfo.io:IR ipwho.is:IR ipapi.co:AZ" when providers disagreed
+	TimeZone    string // IANA time zone of the location, e.g. "Europe/Paris" ("" if unknown)
 }
 
 func (i Info) Location() string {
@@ -351,7 +352,7 @@ var geoProviders = []geoProvider{
 		url:  func(ip string) string { return "https://ipinfo.io/" + ip + "/json" },
 		parse: func(b []byte) (Info, error) {
 			var r struct {
-				IP, City, Region, Country, Org string
+				IP, City, Region, Country, Org, Timezone string
 			}
 			if err := json.Unmarshal(b, &r); err != nil {
 				return Info{}, err
@@ -361,7 +362,7 @@ var geoProviders = []geoProvider{
 			}
 			return Info{IP: r.IP, Country: countryName(r.Country), CountryCode: r.Country,
 				Region: r.Region, City: r.City, ISP: asnPrefix.ReplaceAllString(r.Org, ""),
-				ASN: normASN(asnPrefix.FindString(r.Org))}, nil
+				ASN: normASN(asnPrefix.FindString(r.Org)), TimeZone: r.Timezone}, nil
 		},
 	},
 	{
@@ -379,6 +380,9 @@ var geoProviders = []geoProvider{
 					ISP string `json:"isp"`
 					ASN int    `json:"asn"`
 				} `json:"connection"`
+				Timezone struct {
+					ID string `json:"id"`
+				} `json:"timezone"`
 			}
 			if err := json.Unmarshal(b, &r); err != nil {
 				return Info{}, err
@@ -387,7 +391,8 @@ var geoProviders = []geoProvider{
 				return Info{}, errors.New("failed")
 			}
 			return Info{IP: r.IP, Country: r.Country, CountryCode: r.CountryCode,
-				Region: r.Region, City: r.City, ISP: r.Connection.ISP, ASN: normASN(fmt.Sprint(r.Connection.ASN))}, nil
+				Region: r.Region, City: r.City, ISP: r.Connection.ISP, ASN: normASN(fmt.Sprint(r.Connection.ASN)),
+				TimeZone: r.Timezone.ID}, nil
 		},
 	},
 	{
@@ -404,6 +409,7 @@ var geoProviders = []geoProvider{
 				ASN         string `json:"asn"`
 				Error       bool   `json:"error"`
 				Reason      string `json:"reason"`
+				Timezone    string `json:"timezone"`
 			}
 			if err := json.Unmarshal(b, &r); err != nil {
 				return Info{}, err
@@ -412,7 +418,7 @@ var geoProviders = []geoProvider{
 				return Info{}, fmt.Errorf("failed: %s", r.Reason)
 			}
 			return Info{IP: r.IP, Country: r.CountryName, CountryCode: r.CountryCode,
-				Region: r.Region, City: r.City, ISP: r.Org, ASN: normASN(r.ASN)}, nil
+				Region: r.Region, City: r.City, ISP: r.Org, ASN: normASN(r.ASN), TimeZone: r.Timezone}, nil
 		},
 	},
 }
@@ -477,6 +483,14 @@ func fetchGeo(ctx context.Context, f fetcher, ip string) (Info, error) {
 		for _, i := range ok {
 			if a := results[i].info.ASN; a != "" {
 				info.ASN = a
+				break
+			}
+		}
+	}
+	if info.TimeZone == "" { // only from a provider that agrees on the country
+		for _, i := range votes[codes[0]] {
+			if z := results[i].info.TimeZone; z != "" {
+				info.TimeZone = z
 				break
 			}
 		}

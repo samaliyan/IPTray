@@ -2,14 +2,14 @@
   "FixedFileInfo": {
     "FileVersion": {
       "Major": 2,
-      "Minor": 4,
-      "Patch": 2,
+      "Minor": 5,
+      "Patch": 0,
       "Build": 0
     },
     "ProductVersion": {
       "Major": 2,
-      "Minor": 4,
-      "Patch": 2,
+      "Minor": 5,
+      "Patch": 0,
       "Build": 0
     },
     "FileFlagsMask": "3f",
@@ -22,14 +22,14 @@
     "Comments": "",
     "CompanyName": "IPTray",
     "FileDescription": "IPTray Setup",
-    "FileVersion": "2.4.2",
+    "FileVersion": "2.5.0",
     "InternalName": "IPTray Setup",
     "LegalCopyright": "",
     "LegalTrademarks": "",
     "OriginalFilename": "IPTray-Setup.exe",
     "PrivateBuild": "",
     "ProductName": "IPTray",
-    "ProductVersion": "2.4.2",
+    "ProductVersion": "2.5.0",
     "SpecialBuild": ""
   },
   "VarFileInfo": {

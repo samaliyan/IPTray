@@ -39,6 +39,9 @@ const (
 	idFixRegion = 301 // "Wrong country?" -> it's really <Windows region>
 	idFixOther  = 302 // -> another country (opens iptray.ini with a ready line)
 	idFixRemove = 303 // -> remove my correction
+
+	idTZToggle  = 401 // "Time zone follows IP"
+	idTZRestore = 402 // put the saved time zone back (and turn the option off)
 	idExit      = 199
 )
 
@@ -191,6 +194,12 @@ func fetchLoop() {
 			}
 		}
 		r := doFetch(backoffs, pac, lastGood, demoted)
+		st.mu.Lock()
+		info, fresh := st.info, r.ok && st.lastErr == "" && !st.geoFailed && st.info.known()
+		st.mu.Unlock()
+		if timeZoneStep(getCfg(), info, fresh) {
+			pPostMessageW.Call(uintptr(hwnd), WM_TZ, 0, 0)
+		}
 		if r.eventDriven {
 			lastGood = "" // a new network: the old favourite site may be blocked here
 		}
@@ -257,6 +266,14 @@ var netChanged atomic.Bool
 // requestCheck asks for a check now (network/proxy changed, resume from sleep).
 func requestCheck() {
 	netChanged.Store(true)
+	select {
+	case refreshNow <- struct{}{}:
+	default:
+	}
+}
+
+// wakeFetch starts the next check now (e.g. after IPTray edited its settings).
+func wakeFetch() {
 	select {
 	case refreshNow <- struct{}{}:
 	default:
@@ -690,8 +707,33 @@ func onRefresh() {
 		return
 	}
 	if title := notif.decide(getCfg().Notify, info, silentStart); title != "" {
-		showBalloon(title, fmt.Sprintf("%s\n%s", info.IP, info.Location()))
+		text := fmt.Sprintf("%s\n%s", info.IP, info.Location())
+		showBalloon(title, text)
+		lastToast = toastShown{title, text, time.Now()}
 	}
+}
+
+// lastToast is the last location toast (UI thread).
+type toastShown struct {
+	title, text string
+	at          time.Time
+}
+
+var lastToast toastShown
+
+// onTimeZone shows the toast of a time zone change (UI thread). Right after a
+// location toast both go into one, or the second would replace the first.
+func onTimeZone() {
+	t := takeTZToast()
+	if t == nil || getCfg().Notify == "off" {
+		return
+	}
+	if time.Since(lastToast.at) < 8*time.Second {
+		showBalloon(lastToast.title, lastToast.text+"\n"+t[0]+": "+t[1])
+		lastToast.at = time.Time{}
+		return
+	}
+	showBalloon(t[0], t[1])
 }
 
 // onShowSelf: the user started IPTray again (e.g. from the Start menu). Open
@@ -759,6 +801,9 @@ func showMenu(at *POINT) {
 		add(MF_STRING, idCopyAll, loc+"\tCopy all")
 		if s.info.ISP != "" {
 			note(s.info.ISP)
+		}
+		if t := timeThere(s.info.TimeZone, time.Now()); t != "" && !s.geoFailed {
+			note(t)
 		}
 		if s.v6.IP != "" {
 			v6 := "IPv6: " + s.v6.IP
@@ -834,6 +879,29 @@ func showMenu(at *POINT) {
 	}
 	add(MF_STRING, idRefresh, "Refresh now")
 	add(MF_STRING, idOpenWeb, "Open ipinfo.io in browser")
+	add(MF_SEPARATOR, 0, "")
+	// "Time zone follows IP": the clock shows the time of the VPN's country
+	tzOn := getCfg().TimeZone
+	tz := tzMenuState()
+	tzFlags := uintptr(MF_STRING)
+	if tzOn {
+		tzFlags |= MF_CHECKED
+	}
+	add(tzFlags, idTZToggle, "Time zone follows IP")
+	if tzOn {
+		if tz.current != "" {
+			note("Windows time zone: " + tzDisplay(tz.current))
+		}
+		if tz.auto {
+			note("⚠ Windows \"Set time zone automatically\" is on and may change it back")
+		}
+	}
+	if tz.err != "" {
+		note("⚠ " + tz.err)
+	}
+	if tz.original != "" && !sameZone(tz.original, tz.current) {
+		add(MF_STRING, idTZRestore, truncate("Restore my time zone: "+tzDisplay(tz.original), 80))
+	}
 	add(MF_SEPARATOR, 0, "")
 	add(MF_STRING, idOpenIni, "Settings (iptray.ini)…")
 	add(MF_STRING, idDiag, "Diagnose…")
@@ -939,6 +1007,32 @@ func showMenu(at *POINT) {
 		} else {
 			openURL(configPath())
 		}
+	case idTZToggle:
+		on := !getCfg().TimeZone
+		value := "off"
+		if on {
+			value = "on"
+		}
+		if err := editConfig(func(ini string) string { return withSetting(ini, "timezone", value) }); err != nil {
+			showBalloon("Can't save the setting", err.Error())
+			break
+		}
+		reloadConfigIfChanged() // the menu shows the new state right away
+		tzOptionChanged(on)
+		wakeFetch() // the settings change makes it act on the location now
+	case idTZRestore:
+		if err := editConfig(func(ini string) string { return withSetting(ini, "timezone", "off") }); err != nil {
+			showBalloon("Can't save the setting", err.Error())
+			break
+		}
+		reloadConfigIfChanged()
+		tzOptionChanged(false)
+		if z, err := tzRestoreNow(); err != nil {
+			showBalloon("Can't restore your time zone", err.Error())
+		} else if z != "" {
+			showBalloon("Time zone restored", tzDisplay(z)+"\n(Time zone follows IP is off)")
+		}
+		wakeFetch()
 	case idRefresh:
 		requestRefresh()
 	case idOpenWeb:
@@ -970,6 +1064,7 @@ func showMenu(at *POINT) {
 			showBalloon("Can't change startup setting", err.Error())
 		}
 	case idExit:
+		tzStop() // the clock goes back to your own time zone
 		pDestroyWindow.Call(uintptr(hwnd))
 	}
 }
@@ -991,6 +1086,9 @@ func wndProc(h windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_SHOWSELF:
 		onShowSelf()
+		return 0
+	case WM_TZ:
+		onTimeZone()
 		return 0
 	case WM_OPENFILE:
 		openFileMu.Lock()

@@ -15,6 +15,7 @@ A tiny Windows tray app that shows your **public IP and country right next to th
 - **Reliable location**: asks three services (ipinfo.io, ipwho.is, ipapi.co) over HTTPS and takes the majority.
 - **"Wrong country?" correction**: some ISPs use addresses that every database places in another country (e.g. Iranian connections exiting through an Azerbaijani network). One click in the menu marks that network as your real country; undo any time.
 - **IPv6 leak hint**: a yellow stripe on the badge when your IPv6 address is in a different country than your IPv4.
+- **Time zone follows IP** *(optional, off by default)*: switch your VPN to Paris and the Windows clock moves to Paris time; back home (your Windows region) your own time zone returns. Your original time zone is saved first and restored when you turn the option off, exit or uninstall. The menu also shows the local time at the IP's location.
 - **Quiet notifications**: a toast only when the country really changes (confirmed on two checks), none for ISPs that rotate your IP.
 - Dark-mode menu, high-DPI icons, offline state, diagnose report, per-user installer (no admin rights), starts with Windows.
 
@@ -40,8 +41,19 @@ Tray menu → **Settings (iptray.ini)…** — changes apply as soon as you save
 | `notify` | `country` | `country`, `ip` or `off` |
 | `ipcheck` | *(defaults)* | `https://` IP-check site(s); first is preferred |
 | `override` | — | correct a country, by network number `AS64500=IR,Iran` or range `203.0.113.0/24=IR,Iran` (the "Wrong country?" menu writes these) |
+| `timezone` | `off` | `on` = set the Windows time zone from the IP's location (also the menu item **Time zone follows IP**) |
 
 If IPTray shows a different IP than a website, use **Diagnose…** in the menu: it writes a report showing what every site sees through every route (and what your PAC script does).
+
+### Time zone follows IP
+
+Turn it on with the menu item **Time zone follows IP**. IPTray then sets the Windows time zone (with `tzutil`, no admin rights) to the time zone the location services report for your IP — only after the new location was seen on two checks in a row, so switching servers doesn't make the clock jump. It changes the time zone once per new location: if you pick another one by hand, IPTray leaves it alone until your location changes.
+
+- **Back home** — when the IP is in your Windows region's country — the time zone you had before returns.
+- **Undo**: turn the option off, use **Restore my time zone** in the menu, exit IPTray or uninstall it: your saved time zone is put back (unless you have chosen another one yourself since).
+- If Windows' *Set time zone automatically* is on, it may change the time zone back; the menu warns about this.
+- If your own connection is shown in the wrong country, fix that first with **Wrong country?** — otherwise the clock would follow the wrong country too.
+- Countries with several time zones (US, Russia, …) use the time zone the services report for the city; if none is reported, the clock is left alone.
 
 ## Build from source
 
@@ -70,7 +82,7 @@ Releases are built by GitHub Actions when a tag like `v2.4.1` is pushed.
 
 ## Privacy
 
-IPTray sends your public IP to the IP-check site and the three geolocation services above (HTTPS only). Nothing else is collected or sent.
+IPTray sends your public IP to the IP-check site and the three geolocation services above (HTTPS only). Nothing else is collected or sent. With **Time zone follows IP**, your original time zone is stored in `HKCU\Software\IPTray` (removed by the uninstaller).
 
 ## License
 

@@ -30,12 +30,12 @@ func fakeServer() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/ipapi/"):
-			json.NewEncoder(w).Encode(map[string]string{"ip": "5.5.5.5", "country_name": "Azerbaijan", "country_code": "AZ", "city": "Baku", "org": "X"})
+			json.NewEncoder(w).Encode(map[string]string{"ip": "5.5.5.5", "country_name": "Azerbaijan", "country_code": "AZ", "city": "Baku", "org": "X", "timezone": "Asia/Baku"})
 		case r.URL.Path == "/slow":
 			time.Sleep(1 * time.Second)
 			w.Write([]byte("9.9.9.9"))
 		case strings.HasPrefix(r.URL.Path, "/ipwho/"):
-			w.Write([]byte(`{"ip":"5.5.5.5","success":true,"country":"Iran","country_code":"IR","region":"Tehran","city":"Tehran","connection":{"isp":"MCI"}}`))
+			w.Write([]byte(`{"ip":"5.5.5.5","success":true,"country":"Iran","country_code":"IR","region":"Tehran","city":"Tehran","connection":{"isp":"MCI"},"timezone":{"id":"Asia/Tehran"}}`))
 		case strings.HasPrefix(r.URL.Path, "/ipinfo/"):
 			w.Write([]byte(`{"ip":"5.5.5.5","city":"Tehran","region":"Tehran","country":"ir","org":"AS197207 MCI"}`))
 		case r.URL.Path == "/az": // the odd site from the real diagnose report
@@ -86,6 +86,11 @@ func TestFetchIPAndConsensus(t *testing.T) {
 	}
 	if info.CountryCode != "IR" || info.City != "Tehran" || !strings.Contains(info.Votes, "ipapi.co:AZ") {
 		t.Errorf("unexpected consensus: %+v", info)
+	}
+	// the winner (ipinfo) gave no time zone: taken from a provider that agrees
+	// on the country, never from the one that said Azerbaijan
+	if info.TimeZone != "Asia/Tehran" {
+		t.Errorf("time zone %q, want Asia/Tehran", info.TimeZone)
 	}
 
 	// all endpoints failing -> error

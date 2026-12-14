@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.5.0
+- **Time zone follows IP** (optional, off by default; menu item or `timezone=on` in iptray.ini): the Windows time zone is set to the one of your IP's location, e.g. Paris time on a Paris VPN server. Changed only after the new location is seen on two checks in a row, and only once per location, so a time zone you pick by hand isn't overridden. Back in your own country (Windows region) your original time zone returns; it is also restored when the option is turned off, from the menu (**Restore my time zone**), on Exit and on uninstall. Uses `tzutil`, no admin rights. Warns when Windows' "Set time zone automatically" may undo it.
+- The menu shows the local time at the IP's location ("Time there: 14:32 (UTC+01:00, Europe/Paris)").
+- Location lookups now also read the time zone the services report (taken only from services that agree on the country).
+
 ## 2.4.2
 - Offline is now unmistakable: the light badge is crossed out with a red line.
 - Germany (DE) is black with a light edge instead of grey, so it can't be confused with the offline or "checking" badges.

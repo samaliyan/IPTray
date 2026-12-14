@@ -33,6 +33,7 @@ const (
 	WM_REFRESH  = WM_APP + 2 // posted by the fetch goroutine when new data is ready
 	WM_OPENFILE = WM_APP + 3 // posted by the diagnose goroutine when its report is ready
 	WM_SHOWSELF = WM_APP + 4 // posted by a second instance: "the user launched me again"
+	WM_TZ       = WM_APP + 5 // posted by the fetch goroutine: a time zone toast is waiting
 
 	NIM_ADD    = 0x0
 	NIM_MODIFY = 0x1

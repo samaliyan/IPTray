@@ -80,6 +80,8 @@ func runUninstall() {
 		return
 	}
 	closeRunningInstance()
+	tzStop()                                            // the clock back to the user's own time zone
+	registry.DeleteKey(registry.CURRENT_USER, stateKey) // IPTray's saved state
 
 	// startup entry (only if it points to this installation)
 	if k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE|registry.SET_VALUE); err == nil {

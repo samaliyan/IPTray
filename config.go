@@ -23,6 +23,7 @@ type Config struct {
 	Notify    string        // "country" (default) | "ip" | "off"
 	IPCheck   []string      // IP-check URLs (empty = defaults)
 	Overrides []Override    // manual location for IP ranges the databases get wrong
+	TimeZone  bool          // timezone=on: set the Windows time zone from the IP's location
 }
 
 // Override sets the country for an IP range ("203.0.113.0/24=IR,Iran") or for
@@ -65,6 +66,7 @@ func (c Config) applyOverride(info *Info) {
 		info.CountryCode = o.Code
 		info.Country = o.Name
 		info.Region, info.City = "", "" // they belonged to the database's (wrong) country
+		info.TimeZone = ""              // ...and so did its time zone
 		info.Source = overrideSource
 		info.Votes = ""
 	}
@@ -103,6 +105,13 @@ notify=country
 ; one per line. The tray menu ("Wrong country?") can add these for you.
 ;   override=203.0.113.0/24=IR,Iran
 ;   override=AS64500=IR,Iran
+
+; timezone: set the Windows time zone (the clock) from your IP's location,
+; e.g. a VPN server in Paris -> Paris time. Also in the menu.
+;   off = never change the time zone (default)
+;   on  = follow the IP; back in your own country (Windows region) your
+;         original time zone returns. Turning it off restores it as well.
+timezone=off
 `
 
 func configPath() string {
@@ -294,6 +303,13 @@ func parseConfig(lines []string) Config {
 			case "ip", "off", "country":
 				cfg.Notify = strings.ToLower(v)
 			}
+		case "timezone":
+			switch strings.ToLower(v) {
+			case "on", "yes", "true", "1":
+				cfg.TimeZone = true
+			case "off", "no", "false", "0":
+				cfg.TimeZone = false
+			}
 		case "ipcheck":
 			if strings.HasPrefix(v, "https://") { // HTTPS only: the answer is your (VPN) IP
 				cfg.IPCheck = append(cfg.IPCheck, v)
@@ -344,6 +360,39 @@ func withOverride(ini, target, code, name string) string {
 		ini += "\r\n"
 	}
 	return ini + "override=" + target + "=" + strings.ToUpper(code) + "," + name + "\r\n"
+}
+
+// withSetting returns the ini text with key=value: the first active line for
+// key is replaced (later duplicates removed), or the line is appended.
+// Comments and every other line stay as they are.
+func withSetting(ini, key, value string) string {
+	lines := strings.SplitAfter(ini, "\n")
+	var out strings.Builder
+	done := false
+	for _, l := range lines {
+		t := strings.TrimSpace(strings.TrimPrefix(l, "\ufeff"))
+		if k, _, ok := strings.Cut(t, "="); ok && t[0] != ';' && t[0] != '#' &&
+			strings.EqualFold(strings.TrimSpace(k), key) {
+			if done {
+				continue
+			}
+			done = true
+			if strings.HasPrefix(l, "\ufeff") {
+				out.WriteString("\ufeff")
+			}
+			out.WriteString(key + "=" + value + "\r\n")
+			continue
+		}
+		out.WriteString(l)
+	}
+	res := out.String()
+	if !done {
+		if res != "" && !strings.HasSuffix(res, "\n") {
+			res += "\r\n"
+		}
+		res += key + "=" + value + "\r\n"
+	}
+	return res
 }
 
 // withoutOverride removes active override lines for target (comments stay).
