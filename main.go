@@ -28,21 +28,21 @@ const (
 
 	timerTrayRetry = 1
 
-	idCopyIP  = 101
-	idCopyAll = 102
-	idRefresh = 103
-	idStartup = 104
-	idOpenWeb = 105
-	idOpenIni = 106
-	idDiag    = 107
+	idCopyIP   = 101
+	idCopyAll  = 102
+	idRefresh  = 103
+	idOpenWeb  = 105
+	idSettings = 106
+	idDiag     = 107
 
 	idFixRegion = 301 // "Wrong country?" -> it's really <Windows region>
 	idFixOther  = 302 // -> another country (opens iptray.ini with a ready line)
 	idFixRemove = 303 // -> remove my correction
 
-	idTZToggle  = 401 // "Time zone follows IP"
-	idTZRestore = 402 // put the saved time zone back (and turn the option off)
-	idExit      = 199
+	idFollowTZ      = 401 // "Follow my location" -> Time zone
+	idFollowFormats = 402 // -> Date & number formats
+	idFollowRestore = 403 // -> Restore my settings
+	idExit          = 199
 )
 
 // state is written by the fetch goroutine and read by the UI thread.
@@ -72,6 +72,7 @@ var (
 	trayRetries   int
 	taskbarCreate uint32
 	silentStart   bool // started by Windows at logon: no "Current IP" toast
+	startSettings bool // started with --settings
 	notif         notifier
 
 	refreshNow = make(chan struct{}, 1)
@@ -98,6 +99,8 @@ func main() {
 			return
 		case "autostart":
 			silentStart = true
+		case "settings":
+			startSettings = true // "IPTray.exe --settings": open the Settings window
 		}
 	}
 
@@ -119,7 +122,11 @@ func main() {
 				var pid uint32
 				pGetWindowThreadProcId.Call(h, uintptr(unsafe.Pointer(&pid)))
 				pAllowSetForegroundWin.Call(uintptr(pid))
-				pPostMessageW.Call(h, WM_SHOWSELF, 0, 0)
+				what := uintptr(WM_SHOWSELF)
+				if startSettings {
+					what = WM_SHOWSETTINGS
+				}
+				pPostMessageW.Call(h, what, 0, 0)
 			}
 		}
 		return
@@ -154,12 +161,18 @@ func main() {
 	addTrayIcon()
 	go fetchLoop()
 	startWatchers()
+	if startSettings {
+		openSettings()
+	}
 
 	var msg MSG
 	for {
 		r, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(r) <= 0 {
 			break
+		}
+		if settingsMessage(&msg) {
+			continue // Tab / Enter / Esc in the Settings window
 		}
 		pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
@@ -197,8 +210,8 @@ func fetchLoop() {
 		st.mu.Lock()
 		info, fresh := st.info, r.ok && st.lastErr == "" && !st.geoFailed && st.info.known()
 		st.mu.Unlock()
-		if timeZoneStep(getCfg(), info, fresh) {
-			pPostMessageW.Call(uintptr(hwnd), WM_TZ, 0, 0)
+		if followStep(getCfg(), info, fresh) {
+			postFollowToast()
 		}
 		if r.eventDriven {
 			lastGood = "" // a new network: the old favourite site may be blocked here
@@ -721,20 +734,24 @@ type toastShown struct {
 
 var lastToast toastShown
 
-// onTimeZone shows the toast of a time zone change (UI thread). Right after a
-// location toast both go into one, or the second would replace the first.
-func onTimeZone() {
-	t := takeTZToast()
-	if t == nil || getCfg().Notify == "off" {
+// onFollowToast shows what "Follow my location" changed (UI thread). Right
+// after a location toast both go into one, or the second would replace the first.
+func onFollowToast() {
+	lines := takeFollowToasts()
+	if len(lines) == 0 || getCfg().Notify == "off" {
 		return
 	}
+	text := strings.Join(lines, "\n")
 	if time.Since(lastToast.at) < 8*time.Second {
-		showBalloon(lastToast.title, lastToast.text+"\n"+t[0]+": "+t[1])
+		showBalloon(lastToast.title, lastToast.text+"\n"+text)
 		lastToast.at = time.Time{}
 		return
 	}
-	showBalloon(t[0], t[1])
+	showBalloon("Follow my location", text)
 }
+
+// postFollowToast asks the UI thread to show the waiting follow toast.
+func postFollowToast() { pPostMessageW.Call(uintptr(hwnd), WM_FOLLOW, 0, 0) }
 
 // onShowSelf: the user started IPTray again (e.g. from the Start menu). Open
 // the menu right at the tray icon — a toast could be hidden by Focus Assist.
@@ -785,133 +802,159 @@ func showMenu(at *POINT) {
 	st.mu.Unlock()
 
 	menu, _, _ := pCreatePopupMenu.Call()
-	add := func(flags uintptr, id uintptr, text string) {
-		pAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(utf16ptr(text))))
+	details, _, _ := pCreatePopupMenu.Call()
+	add := func(m uintptr, flags uintptr, id uintptr, text string) {
+		pAppendMenuW.Call(m, flags, id, uintptr(unsafe.Pointer(utf16ptr(text))))
 	}
-	note := func(text string) { add(MF_STRING|MF_GRAYED, 0, truncate(text, 80)) }
+	note := func(m uintptr, text string) { add(m, MF_STRING|MF_GRAYED, 0, truncate(text, 80)) }
+	popup := func(m, sub uintptr, text string) {
+		pAppendMenuW.Call(m, MF_POPUP, sub, uintptr(unsafe.Pointer(utf16ptr(text))))
+	}
 
-	note(appName + " " + appVersion)
-	add(MF_SEPARATOR, 0, "")
+	// 1. status: what you need at a glance; warnings only when there is one.
+	// Everything technical is under "Details".
+	note(menu, appName+" "+appVersion)
+	add(menu, MF_SEPARATOR, 0, "")
 	if s.has {
-		add(MF_STRING, idCopyIP, "IP:  "+s.info.IP+"\tCopy")
+		add(menu, MF_STRING, idCopyIP, "IP:  "+s.info.IP+"\tCopy")
 		loc := s.info.Location()
 		if s.geoFailed {
 			loc = "Location lookup failed (retrying)"
 		}
-		add(MF_STRING, idCopyAll, loc+"\tCopy all")
+		add(menu, MF_STRING, idCopyAll, loc+"\tCopy all")
 		if s.info.ISP != "" {
-			note(s.info.ISP)
+			note(menu, s.info.ISP)
 		}
-		if t := timeThere(s.info.TimeZone, time.Now()); t != "" && !s.geoFailed {
-			note(t)
+		ago := time.Since(s.updated).Round(time.Second)
+		if s.lastErr != "" {
+			note(menu, fmt.Sprintf("⚠ Offline – last successful check %s ago", ago))
+		}
+		if leak, c := ipv6Leak(s.info, s.v6); leak {
+			note(menu, "⚠ IPv6 shows "+c+" – IPv6 may bypass the VPN")
+		}
+		if s.fallback {
+			note(menu, "⚠ Checked via a fallback route (see Details)")
+		}
+		if !s.geoFailed && zoneDiffers(s.info.TimeZone, time.Now(), localOffset()) {
+			note(menu, timeThere(s.info.TimeZone, time.Now()))
+		}
+
+		if s.lastErr != "" {
+			note(details, "Error: "+shortError(s.lastErr))
+		} else {
+			note(details, fmt.Sprintf("Checked %s ago", ago))
 		}
 		if s.v6.IP != "" {
 			v6 := "IPv6: " + s.v6.IP
 			if s.v6.known() {
 				v6 += "  (" + s.v6.Country + ")"
 			}
-			if leak, _ := ipv6Leak(s.info, s.v6); leak {
-				v6 = "⚠ " + v6 + " – different country than IPv4 (IPv6 may bypass the VPN)"
-			}
-			note(v6)
-		}
-		ago := time.Since(s.updated).Round(time.Second)
-		if s.lastErr != "" {
-			note(fmt.Sprintf("OFFLINE – last successful check %s ago", ago))
-			note("Error: " + shortError(s.lastErr))
-		} else {
-			note(fmt.Sprintf("Checked %s ago", ago))
+			note(details, v6)
 		}
 		if s.info.Source == overrideSource {
-			note("Country set by you (Wrong country? menu / iptray.ini)")
+			note(details, "Country set by you (Wrong country?)")
 		} else if s.info.Source != "" && s.info.Source != unknownSource {
-			note("Location data: " + strings.ReplaceAll(s.info.Source, "+", ", "))
+			note(details, "Location data: "+strings.ReplaceAll(s.info.Source, "+", ", "))
 		}
 		if s.info.Votes != "" {
-			note("Sources disagree: " + s.info.Votes)
+			note(details, "Sources disagree: "+s.info.Votes)
 		}
 		via := "Via: " + s.route
 		if s.fallback {
 			via = "Via FALLBACK: " + s.route
 		}
-		note(via)
+		note(details, via)
 		if s.ipNote != "" {
-			note(s.ipNote)
+			note(details, s.ipNote)
 		}
 		if s.pacNt != "" {
-			note(s.pacNt)
+			note(details, s.pacNt)
 		}
 	} else if s.lastErr != "" {
-		note("No connection")
-		note("Error: " + shortError(s.lastErr))
+		note(menu, "⚠ No connection")
+		note(menu, "Error: "+shortError(s.lastErr))
 	} else {
-		note("Checking…")
+		note(menu, "Checking…")
 	}
 	if s.proxyDsc != "" {
-		note("Windows proxy: " + s.proxyDsc)
+		note(details, "Windows proxy: "+s.proxyDsc)
 	}
-	add(MF_SEPARATOR, 0, "")
+	add(menu, MF_SEPARATOR, 0, "")
+
+	// 2. actions on this connection
 	// "Wrong country?": some ISPs use addresses that every database places in
 	// another country (e.g. Iranian ISPs exiting through Azerbaijani networks).
 	var fix fixTarget
 	if s.has && s.lastErr == "" && !s.geoFailed && s.info.known() {
 		fix = correctionTarget(s.info)
 		sub, _, _ := pCreatePopupMenu.Call()
-		subAdd := func(flags uintptr, id uintptr, text string) {
-			pAppendMenuW.Call(sub, flags, id, uintptr(unsafe.Pointer(utf16ptr(text))))
-		}
 		if fix.active {
-			subAdd(MF_STRING|MF_GRAYED, 0, truncate("Corrected for "+fix.label, 80))
-			subAdd(MF_STRING, idFixRemove, "Remove my correction")
+			note(sub, "Corrected for "+fix.label)
+			add(sub, MF_STRING, idFixRemove, "Remove my correction")
 		} else if fix.target != "" {
-			subAdd(MF_STRING|MF_GRAYED, 0, truncate("This network: "+fix.label, 80))
+			note(sub, "This network: "+fix.label)
 			if r := windowsRegion(); r != "" && !strings.EqualFold(r, s.info.CountryCode) {
 				fix.regionCode, fix.regionName = r, countryName(r)
-				subAdd(MF_STRING, idFixRegion, "It's really "+fix.regionName+" (your Windows region)")
+				add(sub, MF_STRING, idFixRegion, "It's really "+fix.regionName+" (your Windows region)")
 			}
-			subAdd(MF_STRING, idFixOther, "Another country… (edit settings)")
+			add(sub, MF_STRING, idFixOther, "Another country…")
 		}
 		if fix.target != "" {
-			pAppendMenuW.Call(menu, MF_POPUP, sub, uintptr(unsafe.Pointer(utf16ptr("Wrong country?"))))
+			popup(menu, sub, "Wrong country?")
 		} else {
 			pDestroyMenu.Call(sub)
 		}
 	}
-	add(MF_STRING, idRefresh, "Refresh now")
-	add(MF_STRING, idOpenWeb, "Open ipinfo.io in browser")
-	add(MF_SEPARATOR, 0, "")
-	// "Time zone follows IP": the clock shows the time of the VPN's country
-	tzOn := getCfg().TimeZone
-	tz := tzMenuState()
-	tzFlags := uintptr(MF_STRING)
-	if tzOn {
-		tzFlags |= MF_CHECKED
-	}
-	add(tzFlags, idTZToggle, "Time zone follows IP")
-	if tzOn {
-		if tz.current != "" {
-			note("Windows time zone: " + tzDisplay(tz.current))
+	add(menu, MF_STRING, idRefresh, "Refresh now")
+	add(menu, MF_SEPARATOR, 0, "")
+
+	// 3. "Follow my location": Windows settings that follow the IP
+	c := getCfg()
+	follow, _, _ := pCreatePopupMenu.Call()
+	checked := func(on bool) uintptr {
+		if on {
+			return MF_STRING | MF_CHECKED
 		}
-		if tz.auto {
-			note("⚠ Windows \"Set time zone automatically\" is on and may change it back")
+		return MF_STRING
+	}
+	add(follow, checked(c.TimeZone), idFollowTZ, "Time zone")
+	add(follow, checked(c.DateFormat), idFollowFormats, "Date && number formats")
+	add(follow, MF_SEPARATOR, 0, "")
+	tzi, lci := tzFollower.info(), localeFollower.info()
+	warn := false
+	if tzi.current != "" {
+		note(follow, "Time zone: "+tzDisplay(tzi.current))
+	}
+	if lci.current != "" {
+		note(follow, "Formats: "+localeDisplay(lci.current))
+	}
+	for _, e := range []string{tzi.err, lci.err} {
+		if e != "" {
+			note(follow, "⚠ "+e)
+			warn = true
 		}
 	}
-	if tz.err != "" {
-		note("⚠ " + tz.err)
+	if c.TimeZone && tzAutoOn() {
+		note(follow, "⚠ Windows sets the time zone automatically and may change it back")
 	}
-	if tz.original != "" && !sameZone(tz.original, tz.current) {
-		add(MF_STRING, idTZRestore, truncate("Restore my time zone: "+tzDisplay(tz.original), 80))
+	if anySaved() {
+		add(follow, MF_SEPARATOR, 0, "")
+		add(follow, MF_STRING, idFollowRestore, "Restore my settings")
 	}
-	add(MF_SEPARATOR, 0, "")
-	add(MF_STRING, idOpenIni, "Settings (iptray.ini)…")
-	add(MF_STRING, idDiag, "Diagnose…")
-	flags := uintptr(MF_STRING)
-	if startupEnabled() {
-		flags |= MF_CHECKED
+	followTitle := "Follow my location"
+	if warn {
+		followTitle += "  ⚠"
 	}
-	add(flags, idStartup, "Run at Windows startup")
-	add(MF_SEPARATOR, 0, "")
-	add(MF_STRING, idExit, "Exit")
+	popup(menu, follow, followTitle)
+
+	// 4. the rest
+	add(details, MF_SEPARATOR, 0, "")
+	add(details, MF_STRING, idOpenWeb, "Open ipinfo.io in browser")
+	add(details, MF_STRING, idDiag, "Diagnose…")
+	popup(menu, details, "Details")
+	add(menu, MF_STRING, idSettings, "Settings…")
+	add(menu, MF_SEPARATOR, 0, "")
+	add(menu, MF_STRING, idExit, "Exit")
 	if s.has {
 		pSetMenuDefaultItem.Call(menu, idCopyIP, 0) // bold IP line
 	}
@@ -991,61 +1034,40 @@ func showMenu(at *POINT) {
 		notif.rebase(false)
 		requestRefresh()
 	case idFixOther:
-		// add a ready-made line to fill in, then open the file
-		line := "; Wrong country? Remove the ';' below and put the right 2-letter code and name:\r\n" +
-			";override=" + fix.target + "=XX,Country name\r\n"
-		if err := editConfig(func(ini string) string {
-			if strings.Contains(ini, ";override="+fix.target+"=XX") {
-				return ini
-			}
-			if ini != "" && !strings.HasSuffix(ini, "\n") {
-				ini += "\r\n"
-			}
-			return ini + line
-		}); err != nil {
-			showBalloon("Can't open the settings", err.Error())
-		} else {
-			openURL(configPath())
+		openSettingsFix(fix.target)
+	case idFollowTZ, idFollowFormats:
+		old := getCfg()
+		key, on := "timezone", !old.TimeZone
+		if cmd == idFollowFormats {
+			key, on = "dateformat", !old.DateFormat
 		}
-	case idTZToggle:
-		on := !getCfg().TimeZone
 		value := "off"
 		if on {
 			value = "on"
 		}
-		if err := editConfig(func(ini string) string { return withSetting(ini, "timezone", value) }); err != nil {
+		if err := editConfig(func(ini string) string { return withSetting(ini, key, value) }); err != nil {
 			showBalloon("Can't save the setting", err.Error())
 			break
 		}
 		reloadConfigIfChanged() // the menu shows the new state right away
-		tzOptionChanged(on)
-		wakeFetch() // the settings change makes it act on the location now
-	case idTZRestore:
-		if err := editConfig(func(ini string) string { return withSetting(ini, "timezone", "off") }); err != nil {
+		settingsApplied(old, getCfg())
+	case idFollowRestore:
+		old := getCfg()
+		if err := editConfig(func(ini string) string {
+			return withSetting(withSetting(ini, "timezone", "off"), "dateformat", "off")
+		}); err != nil {
 			showBalloon("Can't save the setting", err.Error())
 			break
 		}
 		reloadConfigIfChanged()
-		tzOptionChanged(false)
-		if z, err := tzRestoreNow(); err != nil {
-			showBalloon("Can't restore your time zone", err.Error())
-		} else if z != "" {
-			showBalloon("Time zone restored", tzDisplay(z)+"\n(Time zone follows IP is off)")
-		}
-		wakeFetch()
+		settingsApplied(old, getCfg())
+		followRestoreNow()
 	case idRefresh:
 		requestRefresh()
 	case idOpenWeb:
 		openURL("https://ipinfo.io/")
-	case idOpenIni:
-		reloadConfigIfChanged() // creates the file if it's missing
-		if _, err := os.Stat(configPath()); err != nil {
-			windows.MessageBox(windows.HWND(hwnd), utf16ptr("Can't create the settings file:\n"+configPath()+
-				"\n\nThe folder is probably read-only. Install IPTray with IPTray-Setup.exe or move it to a writable folder."),
-				utf16ptr(appName), 0x30)
-			break
-		}
-		openURL(configPath())
+	case idSettings:
+		openSettings()
 	case idDiag:
 		if !diagRunning.CompareAndSwap(false, true) {
 			break // already running
@@ -1059,12 +1081,9 @@ func showMenu(at *POINT) {
 			openFileMu.Unlock()
 			pPostMessageW.Call(uintptr(hwnd), WM_OPENFILE, 0, 0)
 		}()
-	case idStartup:
-		if err := setStartup(!startupEnabled()); err != nil {
-			showBalloon("Can't change startup setting", err.Error())
-		}
 	case idExit:
-		tzStop() // the clock goes back to your own time zone
+		closeSettings()
+		followStop() // your own time zone and formats come back
 		pDestroyWindow.Call(uintptr(hwnd))
 	}
 }
@@ -1087,8 +1106,11 @@ func wndProc(h windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	case WM_SHOWSELF:
 		onShowSelf()
 		return 0
-	case WM_TZ:
-		onTimeZone()
+	case WM_SHOWSETTINGS:
+		openSettings()
+		return 0
+	case WM_FOLLOW:
+		onFollowToast()
 		return 0
 	case WM_OPENFILE:
 		openFileMu.Lock()

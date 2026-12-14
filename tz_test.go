@@ -69,72 +69,72 @@ func TestTZTargetAndWant(t *testing.T) {
 		t.Error("unknown IANA name should fall back to the country")
 	}
 	// abroad: the location's zone
-	if got := tzWant(paris, "IR", "Iran Standard Time", "Iran Standard Time"); got != "Romance Standard Time" {
+	if got := followWant(paris, "IR", "Iran Standard Time", "Iran Standard Time", tzTarget(paris)); got != "Romance Standard Time" {
 		t.Errorf("abroad: %q", got)
 	}
 	// home: the saved original, not the services' guess
 	home := Info{IP: "2.2.2.2", CountryCode: "ir", TimeZone: "Asia/Tehran", Source: "x"}
-	if got := tzWant(home, "IR", "Iran Standard Time_dstoff", "Romance Standard Time"); got != "Iran Standard Time_dstoff" {
+	if got := followWant(home, "IR", "Iran Standard Time_dstoff", "Romance Standard Time", tzTarget(home)); got != "Iran Standard Time_dstoff" {
 		t.Errorf("home with backup: %q", got)
 	}
 	// home, never changed: leave whatever is set
-	if got := tzWant(home, "IR", "", "Arabian Standard Time"); got != "Arabian Standard Time" {
+	if got := followWant(home, "IR", "", "Arabian Standard Time", tzTarget(home)); got != "Arabian Standard Time" {
 		t.Errorf("home without backup: %q", got)
 	}
-	if tzWant(unk, "IR", "x", "y") != "" {
+	if followWant(unk, "IR", "x", "y", tzTarget(unk)) != "" {
 		t.Error("unknown location must not change anything")
 	}
 }
 
-func TestTZSyncer(t *testing.T) {
-	var s tzSyncer
+func TestFollowSyncer(t *testing.T) {
+	var s followSyncer
 	const paris, tehran, berlin = "Romance Standard Time", "Iran Standard Time", "W. Europe Standard Time"
-	if s.next(paris, tehran) != "" {
+	if s.next(paris, tehran, sameZone) != "" {
 		t.Fatal("first sighting must wait for confirmation")
 	}
-	if s.next(paris, tehran) != paris {
+	if s.next(paris, tehran, sameZone) != paris {
 		t.Fatal("second sighting must apply")
 	}
-	if s.next(paris, paris) != "" || s.next(paris, tehran) != "" {
+	if s.next(paris, paris, sameZone) != "" || s.next(paris, tehran, sameZone) != "" {
 		t.Fatal("applied once: don't fight a manual change")
 	}
 	// a server switch passes briefly through Berlin: not applied
-	if s.next(berlin, paris) != "" || s.next(paris, paris) != "" {
+	if s.next(berlin, paris, sameZone) != "" || s.next(paris, paris, sameZone) != "" {
 		t.Fatal("a single sighting must not change the clock")
 	}
-	if s.next("", paris) != "" || s.next(berlin, paris) != "" || s.next(berlin, paris) != berlin {
+	if s.next("", paris, sameZone) != "" || s.next(berlin, paris, sameZone) != "" || s.next(berlin, paris, sameZone) != berlin {
 		t.Fatal("new location after confirmation")
 	}
 	// already in place: nothing to do, but remembered
 	s.reset(false)
-	s.next(tehran, tehran)
-	if s.next(tehran, tehran) != "" {
+	s.next(tehran, tehran, sameZone)
+	if s.next(tehran, tehran, sameZone) != "" {
 		t.Fatal("same zone: no change")
 	}
 	// turned on by the user: act right away
 	s.reset(true)
-	if s.next(paris, tehran) != paris {
+	if s.next(paris, tehran, sameZone) != paris {
 		t.Fatal("immediate after the user turned it on")
 	}
-	if s.next(berlin, paris) != "" {
+	if s.next(berlin, paris, sameZone) != "" {
 		t.Fatal("immediate is used up after one result")
 	}
 	// _dstoff is the same zone
 	s.reset(true)
-	if s.next(tehran, tehran+"_dstoff") != "" {
+	if s.next(tehran, tehran+"_dstoff", sameZone) != "" {
 		t.Fatal("dstoff variant counts as the same zone")
 	}
 }
 
-func TestTZRestoreOnOff(t *testing.T) {
+func TestRestoreOnOff(t *testing.T) {
 	const orig, set = "Iran Standard Time", "Romance Standard Time"
-	if !tzRestoreOnOff(orig, set, set) {
+	if !restoreOnOff(orig, set, set, sameZone) {
 		t.Error("still ours: restore")
 	}
-	if tzRestoreOnOff(orig, set, "Arabian Standard Time") {
+	if restoreOnOff(orig, set, "Arabian Standard Time", sameZone) {
 		t.Error("user changed it meanwhile: leave it")
 	}
-	if tzRestoreOnOff(orig, orig, orig) || tzRestoreOnOff(orig, "", set) || tzRestoreOnOff("", set, set) {
+	if restoreOnOff(orig, orig, orig, sameZone) || restoreOnOff(orig, "", set, sameZone) || restoreOnOff("", set, set, sameZone) {
 		t.Error("nothing to restore")
 	}
 }

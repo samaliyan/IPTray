@@ -16,14 +16,15 @@ import (
 // Config is read from iptray.ini next to the exe (created with defaults if missing).
 // It is re-read automatically when the file changes, no restart needed.
 type Config struct {
-	Interval  time.Duration // how often to check the IP
-	Method    string        // "system" (default): Windows network settings, same as the browser; "builtin": own client
-	Proxy     string        // manual proxy URL, overrides everything ("" = none)
-	BadProxy  string        // proxy= value that could not be understood (checks stop until fixed)
-	Notify    string        // "country" (default) | "ip" | "off"
-	IPCheck   []string      // IP-check URLs (empty = defaults)
-	Overrides []Override    // manual location for IP ranges the databases get wrong
-	TimeZone  bool          // timezone=on: set the Windows time zone from the IP's location
+	Interval   time.Duration // how often to check the IP
+	Method     string        // "system" (default): Windows network settings, same as the browser; "builtin": own client
+	Proxy      string        // manual proxy URL, overrides everything ("" = none)
+	BadProxy   string        // proxy= value that could not be understood (checks stop until fixed)
+	Notify     string        // "country" (default) | "ip" | "off"
+	IPCheck    []string      // IP-check URLs (empty = defaults)
+	Overrides  []Override    // manual location for IP ranges the databases get wrong
+	TimeZone   bool          // timezone=on: set the Windows time zone from the IP's location
+	DateFormat bool          // dateformat=on: set the date, time & number formats from it
 }
 
 // Override sets the country for an IP range ("203.0.113.0/24=IR,Iran") or for
@@ -112,6 +113,11 @@ notify=country
 ;   on  = follow the IP; back in your own country (Windows region) your
 ;         original time zone returns. Turning it off restores it as well.
 timezone=off
+
+; dateformat: the same for the date, time & number formats ("Regional
+;   format"), e.g. French formats on a French server. Your own formats,
+;   including customised ones, are saved and restored the same way.
+dateformat=off
 `
 
 func configPath() string {
@@ -283,16 +289,7 @@ func parseConfig(lines []string) Config {
 				cfg.Method = strings.ToLower(v)
 			}
 		case "proxy":
-			if v == "" {
-				cfg.Proxy = ""
-				continue
-			}
-			p := v
-			if !strings.Contains(p, "://") {
-				p = "http://" + p
-			}
-			if u, err := url.Parse(p); err == nil && u.Host != "" &&
-				(u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "socks5" || u.Scheme == "socks5h") {
+			if p, ok := parseProxyValue(v); ok {
 				cfg.Proxy, cfg.BadProxy = p, ""
 			} else {
 				// never silently go direct when the user asked for a proxy
@@ -304,50 +301,92 @@ func parseConfig(lines []string) Config {
 				cfg.Notify = strings.ToLower(v)
 			}
 		case "timezone":
-			switch strings.ToLower(v) {
-			case "on", "yes", "true", "1":
-				cfg.TimeZone = true
-			case "off", "no", "false", "0":
-				cfg.TimeZone = false
+			if b, ok := parseOnOff(v); ok {
+				cfg.TimeZone = b
+			}
+		case "dateformat":
+			if b, ok := parseOnOff(v); ok {
+				cfg.DateFormat = b
 			}
 		case "ipcheck":
-			if strings.HasPrefix(v, "https://") { // HTTPS only: the answer is your (VPN) IP
+			if validIPCheck(v) {
 				cfg.IPCheck = append(cfg.IPCheck, v)
 			}
 		case "override":
-			// CIDR=CC,Name  or  ASnnn=CC,Name
-			target, rest, ok := strings.Cut(v, "=")
-			if !ok {
-				continue
-			}
-			target = strings.TrimSpace(target)
-			var ipnet *net.IPNet
-			asn := ""
-			if strings.HasPrefix(strings.ToUpper(target), "AS") {
-				if asn = normASN(target); asn == "" {
-					continue
-				}
-			} else {
-				var err error
-				if _, ipnet, err = net.ParseCIDR(target); err != nil {
-					continue
-				}
-			}
-			code, name, _ := strings.Cut(rest, ",")
-			code = strings.ToUpper(strings.TrimSpace(code))
-			name = strings.TrimSpace(name)
-			if !isCountryCode(code) || code == "XX" { // XX = unfilled template
-				continue
-			}
-			if name == "" {
-				name = countryName(code)
-			}
-			if code != "" {
-				cfg.Overrides = append(cfg.Overrides, Override{Net: ipnet, ASN: asn, Code: code, Name: name})
+			if o, ok := parseOverrideValue(v); ok {
+				cfg.Overrides = append(cfg.Overrides, o)
 			}
 		}
 	}
 	return cfg
+}
+
+// parseProxyValue checks a proxy= value ("" = no proxy). A bare
+// "host:port" means an HTTP proxy.
+func parseProxyValue(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", true
+	}
+	p := v
+	if !strings.Contains(p, "://") {
+		p = "http://" + p
+	}
+	u, err := url.Parse(p)
+	if err != nil || u.Host == "" || u.Port() == "" && !strings.HasPrefix(u.Scheme, "http") {
+		return "", false
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+		return p, true
+	}
+	return "", false
+}
+
+// validIPCheck: an ipcheck= site must be HTTPS (the answer is your VPN IP).
+func validIPCheck(v string) bool {
+	u, err := url.Parse(v)
+	return err == nil && u.Scheme == "https" && u.Host != "" && strings.HasPrefix(v, "https://")
+}
+
+// parseOverrideValue parses "CIDR=CC,Name" or "ASnnn=CC,Name" (Name optional).
+func parseOverrideValue(v string) (Override, bool) {
+	target, rest, ok := strings.Cut(v, "=")
+	if !ok {
+		return Override{}, false
+	}
+	target = strings.TrimSpace(target)
+	var ipnet *net.IPNet
+	asn := ""
+	if strings.HasPrefix(strings.ToUpper(target), "AS") {
+		if asn = normASN(target); asn == "" {
+			return Override{}, false
+		}
+	} else {
+		var err error
+		if _, ipnet, err = net.ParseCIDR(target); err != nil {
+			return Override{}, false
+		}
+	}
+	code, name, _ := strings.Cut(rest, ",")
+	code = strings.ToUpper(strings.TrimSpace(code))
+	name = strings.TrimSpace(name)
+	if !isCountryCode(code) || code == "XX" { // XX = unfilled template
+		return Override{}, false
+	}
+	if name == "" {
+		name = countryName(code)
+	}
+	return Override{Net: ipnet, ASN: asn, Code: code, Name: name}, true
+}
+
+// String is the override as written in iptray.ini.
+func (o Override) String() string {
+	t := o.ASN
+	if o.Net != nil {
+		t = o.Net.String()
+	}
+	return t + "=" + o.Code + "," + o.Name
 }
 
 // ---- editing overrides in iptray.ini (used by the "Wrong country?" menu) ----
@@ -362,10 +401,31 @@ func withOverride(ini, target, code, name string) string {
 	return ini + "override=" + target + "=" + strings.ToUpper(code) + "," + name + "\r\n"
 }
 
+func parseOnOff(v string) (value, ok bool) {
+	switch strings.ToLower(v) {
+	case "on", "yes", "true", "1":
+		return true, true
+	case "off", "no", "false", "0":
+		return false, true
+	}
+	return false, false
+}
+
 // withSetting returns the ini text with key=value: the first active line for
 // key is replaced (later duplicates removed), or the line is appended.
 // Comments and every other line stay as they are.
 func withSetting(ini, key, value string) string {
+	return withSettingLines(ini, key, []string{value})
+}
+
+// withSettingLines is withSetting for keys that may appear several times
+// (ipcheck=, override=): all active lines for key are replaced by one line
+// per value, where the first one was. No values: the lines are removed.
+func withSettingLines(ini, key string, values []string) string {
+	block := ""
+	for _, v := range values {
+		block += key + "=" + v + "\r\n"
+	}
 	lines := strings.SplitAfter(ini, "\n")
 	var out strings.Builder
 	done := false
@@ -380,17 +440,17 @@ func withSetting(ini, key, value string) string {
 			if strings.HasPrefix(l, "\ufeff") {
 				out.WriteString("\ufeff")
 			}
-			out.WriteString(key + "=" + value + "\r\n")
+			out.WriteString(block)
 			continue
 		}
 		out.WriteString(l)
 	}
 	res := out.String()
-	if !done {
+	if !done && block != "" {
 		if res != "" && !strings.HasSuffix(res, "\n") {
 			res += "\r\n"
 		}
-		res += key + "=" + value + "\r\n"
+		res += block
 	}
 	return res
 }

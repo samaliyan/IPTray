@@ -1,6 +1,7 @@
 package main
 
-// "Time zone follows IP": pure decisions, no Windows calls (unit-tested).
+// "Time zone follows IP": which Windows time zone a location has (pure,
+// unit-tested). The when/how of changing it is in follow.go.
 
 import (
 	"fmt"
@@ -22,75 +23,27 @@ func tzTarget(info Info) string {
 	return countryWindowsZone[strings.ToUpper(info.CountryCode)]
 }
 
-// tzWant is the time zone Windows should have for this location. In the
-// user's own country (Windows region) that is their original time zone — the
-// one they chose, not the services' guess — or, if IPTray never changed it,
-// whatever is set now.
-func tzWant(info Info, homeRegion, original, current string) string {
-	if !info.known() {
-		return ""
-	}
-	if homeRegion != "" && strings.EqualFold(info.CountryCode, homeRegion) {
-		if original != "" {
-			return original
-		}
-		return current
-	}
-	return tzTarget(info)
-}
-
-// tzSyncer decides when to change the time zone. A new target is applied
-// only after it was seen on two checks in a row (switching VPN servers passes
-// briefly through other locations), and only once: if the user then sets
-// another time zone by hand, IPTray doesn't fight them until the location
-// changes again.
-type tzSyncer struct {
-	cand      string // target seen on the last check
-	applied   string // last target acted on
-	immediate bool   // the next target needs no second sighting (user just turned it on)
-}
-
-// next returns the time zone to set now, or "" for nothing to do.
-func (s *tzSyncer) next(target, current string) string {
-	if target == "" {
-		s.cand = "" // unknown location: start over
-		return ""
-	}
-	if target != s.cand && !s.immediate {
-		s.cand = target
-		return ""
-	}
-	s.cand, s.immediate = target, false
-	if strings.EqualFold(target, s.applied) {
-		return ""
-	}
-	s.applied = target
-	if sameZone(target, current) {
-		return ""
-	}
-	return target
-}
-
-// reset forgets what was applied; immediate: act on the very next result.
-func (s *tzSyncer) reset(immediate bool) {
-	*s = tzSyncer{immediate: immediate}
-}
-
-// sameZone compares Windows time zone IDs.
-// A switched-off daylight saving ("…_dstoff") is ignored: it is the user's
-// choice within the same zone, not another zone.
+// sameZone compares Windows time zone IDs. A switched-off daylight saving
+// ("…_dstoff") is ignored: it is the user's choice within the same zone.
 func sameZone(a, b string) bool {
 	return strings.EqualFold(strings.TrimSuffix(a, dstOffSuffix), strings.TrimSuffix(b, dstOffSuffix))
 }
 
 const dstOffSuffix = "_dstoff"
 
-// tzRestoreOnOff: the feature is off and a backup exists. Restore it only if
-// the clock still shows the zone IPTray set (otherwise the user has chosen
-// one themselves since). The backup is dropped either way.
-func tzRestoreOnOff(original, applied, current string) bool {
-	return original != "" && applied != "" && current != "" &&
-		sameZone(current, applied) && !sameZone(current, original)
+// zoneDiffers: the clock at the IP's location (IANA tz) shows another time
+// than this PC (localOffset, seconds east of UTC) — only then is
+// "Time there" worth a line in the menu.
+func zoneDiffers(tz string, now time.Time, localOffset int) bool {
+	if tz == "" {
+		return false
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return false
+	}
+	_, off := now.In(loc).Zone()
+	return off != localOffset
 }
 
 // timeThere is the menu line with the time at the IP's location, e.g.

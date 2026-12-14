@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.0
+- **Date & number formats follow IP** (optional, off by default): the Windows regional format becomes that of the IP's country, e.g. French on a French server. Only the formats change — not the display language, keyboard or Windows region. Your own formats are saved first, including customisations such as a Persian calendar or a custom short date, and restored exactly (home again, option off, **Restore my settings**, Exit, uninstall). `dateformat=on` in iptray.ini.
+- **Settings window** (menu **Settings…**, or `IPTray.exe --settings`): every option in one place, validated before saving with the cursor put on any mistake. iptray.ini is still where settings are kept; comments and unknown lines stay.
+- **Redesigned menu**: the IP, location and ISP at the top, ⚠ warnings only when they apply, technical lines moved to **Details**, both "follow" options and **Restore my settings** under **Follow my location**, "Run at Windows startup" moved to Settings. "Time there" is shown only when it differs from your clock.
+- **Wrong country? → Another country…** opens Settings with the correction ready to complete instead of a template in Notepad.
+- `proxy=` without a port is rejected for SOCKS proxies (it could never work); the interval is limited to 3–3600 seconds in the Settings window.
+- Design notes: docs/ux-review.md.
+
 ## 2.5.0
 - **Time zone follows IP** (optional, off by default; menu item or `timezone=on` in iptray.ini): the Windows time zone is set to the one of your IP's location, e.g. Paris time on a Paris VPN server. Changed only after the new location is seen on two checks in a row, and only once per location, so a time zone you pick by hand isn't overridden. Back in your own country (Windows region) your original time zone returns; it is also restored when the option is turned off, from the menu (**Restore my time zone**), on Exit and on uninstall. Uses `tzutil`, no admin rights. Warns when Windows' "Set time zone automatically" may undo it.
 - The menu shows the local time at the IP's location ("Time there: 14:32 (UTC+01:00, Europe/Paris)").
